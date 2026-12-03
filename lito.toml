@@ -1,0 +1,26 @@
+[package]
+name = "lipng"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "lipng"
+module = "lipng"
+archive = "lipng"
+
+[[test]]
+name = "lipng-tests"
+sources = ["tests/main.cpp", "tests/png.cpp"]
+
+[profile.base]
+exceptions = false
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.11", pub = true }
+licompto = { version = "0.1.0", pub = true }
+licrypto = { version = "0.2.2" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.11" }
