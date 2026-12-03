@@ -12,6 +12,22 @@ struct Layout {
     unsigned bits_per_pixel;
 };
 
+constexpr auto is_grayscale(ColorType color) noexcept -> bool {
+    return color == ColorType::Grayscale || color == ColorType::GrayscaleAlpha;
+}
+
+constexpr auto has_alpha(ColorType color) noexcept -> bool {
+    return color == ColorType::GrayscaleAlpha || color == ColorType::Rgba;
+}
+
+constexpr auto sample_max(unsigned depth) noexcept -> unsigned {
+    return (1u << depth) - 1;
+}
+
+constexpr auto sample_scale(unsigned depth) noexcept -> unsigned {
+    return 65535u / sample_max(depth);
+}
+
 auto packed_sample(const rstd::byte* row, rstd::size_t x, unsigned bits) noexcept -> unsigned {
     const unsigned per_byte = 8 / bits;
     const auto     shift    = static_cast<unsigned>(per_byte - 1 - x % per_byte) * bits;

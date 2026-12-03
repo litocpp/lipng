@@ -380,6 +380,10 @@ TEST(Png, OptimizerReturnsOriginalForNoSavingsUnsafeChunksAndApng) {
     auto rejected     = lipng::encode(unsafe_image);
     ASSERT_TRUE(rejected.is_err());
     EXPECT_TRUE(rejected.unwrap_err().is_UnsupportedChunk());
+    auto interlace =
+        lipng::optimize(unsafe.as_slice(), { .interlace = lipng::InterlacePolicy::Adam7 });
+    ASSERT_TRUE(interlace.is_err());
+    EXPECT_TRUE(interlace.unwrap_err().is_UnsupportedChunk());
 
     auto animated = one_pixel_png();
     append_chunk(animated, "acTL"_bytes, "\x00\x00\x00\x01\x00\x00\x00\x00"_bytes);
@@ -408,4 +412,318 @@ TEST(Png, RecognizesAnimationOnlyWithAnimationControl) {
     EXPECT_TRUE(rstd::move(decoder).decode().is_ok());
     auto optimized = lipng::optimize(input.as_slice()).unwrap();
     EXPECT_EQ(optimized.as_slice(), input.as_slice());
+}
+
+namespace
+{
+using lipng::InterlacePolicy;
+
+void put_sample16(Vec<u8>& pixels, usize index, unsigned value) {
+    pixels[index]            = sample_byte(value >> 8);
+    pixels[index + usize(1)] = sample_byte(value);
+}
+
+auto optimized_image(const lipng::Image& image, lipng::OptimizeOptions options = {})
+    -> lipng::Image {
+    auto input  = lipng::encode(image, { Filter::None, licompto::Compression::None }).unwrap();
+    auto result = lipng::optimize(input.as_slice(), options).unwrap();
+    return lipng::decode(result.as_slice()).unwrap();
+}
+
+auto rgba16(const lipng::Image& image, unsigned x, unsigned y) -> u64 {
+    auto width    = image.header.width.to_primitive();
+    auto depth    = unsigned(image.header.bit_depth.to_primitive());
+    auto type     = image.header.color_type;
+    auto gray     = type == ColorType::Grayscale || type == ColorType::GrayscaleAlpha;
+    auto alpha    = type == ColorType::Rgba || type == ColorType::GrayscaleAlpha;
+    auto indexed  = type == ColorType::Indexed;
+    auto channels = (gray || indexed ? 1u : 3u) + unsigned(alpha);
+    auto bytes    = image.pixels.as_slice();
+    auto row      = y * ((width * depth * channels + 7) / 8);
+    auto sample   = [&](unsigned channel) -> unsigned {
+        auto bit   = (x * channels + channel) * depth;
+        auto i     = usize(row + bit / 8);
+        auto first = unsigned(bytes[i].to_primitive());
+        if (depth == 16) return (first << 8) | bytes[i + usize(1)].to_primitive();
+        return (first >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
+    };
+    auto pack = [](unsigned r, unsigned g, unsigned b, unsigned a) {
+        return u64((rstd::uint64_t(r) << 48) | (rstd::uint64_t(g) << 32) |
+                   (rstd::uint64_t(b) << 16) | a);
+    };
+    auto r = sample(0);
+    if (indexed) {
+        const auto& color = image.palette[usize(r)];
+        auto a = usize(r) < image.palette_alpha.len() ? image.palette_alpha[usize(r)] : u8(255);
+        return pack(color.red.to_primitive() * 257u,
+                    color.green.to_primitive() * 257u,
+                    color.blue.to_primitive() * 257u,
+                    a.to_primitive() * 257u);
+    }
+    auto g     = gray ? r : sample(1);
+    auto b     = gray ? r : sample(2);
+    auto limit = (1u << depth) - 1;
+    auto a     = alpha ? sample(channels - 1) : limit;
+    if (image.transparent_color.is_some()) {
+        const auto& key = *image.transparent_color;
+        if (key.red == u16(r) && (gray || (key.green == u16(g) && key.blue == u16(b)))) a = 0;
+    }
+    auto scale = 65535u / limit;
+    return pack(r * scale, g * scale, b * scale, a * scale);
+}
+
+void expect_samples(const lipng::Image& before, const lipng::Image& after) {
+    ASSERT_EQ(before.header.width, after.header.width);
+    ASSERT_EQ(before.header.height, after.header.height);
+    for (unsigned y = 0; y < before.header.height.to_primitive(); ++y)
+        for (unsigned x = 0; x < before.header.width.to_primitive(); ++x)
+            ASSERT_EQ(rgba16(before, x, y), rgba16(after, x, y));
+}
+
+auto stored_png(const lipng::Image& image) -> Vec<u8> {
+    return lipng::encode(image, { Filter::None, licompto::Compression::None }).unwrap();
+}
+} // namespace
+
+TEST(Png, ConvertsEqualRgbChannelsToGrayscaleWithMetadata) {
+    auto rgb = test_pixels({ ColorType::Rgb, 16, 3 }, 33, 24, Interlace::None);
+    for (usize i {}; i < rgb.pixels.len(); i += usize(6)) {
+        auto value = (0x1234u + unsigned(i.to_primitive()) * 107u) & 65535u;
+        for (usize c {}; c < usize(6); c += usize(2)) put_sample16(rgb.pixels, i + c, value);
+    }
+    rgb.transparent_color = Some(lipng::TransparentColor { u16(0x1234), u16(0x1234), u16(0x1234) });
+    rgb.ancillary.push(
+        { chunk_type("sBIT"_bytes), bytes("\x10\x10\x10"_bytes), ChunkLocation::BeforePalette });
+    rgb.ancillary.push({ chunk_type("bKGD"_bytes),
+                         bytes("\x12\x34\x12\x34\x12\x34"_bytes),
+                         ChunkLocation::BeforePalette });
+    auto gray = optimized_image(rgb);
+    EXPECT_TRUE(gray.header.color_type == ColorType::Grayscale);
+    EXPECT_EQ(gray.header.bit_depth, u8(16));
+    ASSERT_TRUE(gray.transparent_color.is_some());
+    EXPECT_EQ(gray.transparent_color->red, u16(0x1234));
+    ASSERT_EQ(gray.ancillary.len(), usize(2));
+    EXPECT_EQ(gray.ancillary[usize(0)].data.as_slice(), "\x10"_bytes);
+    EXPECT_EQ(gray.ancillary[usize(1)].data.as_slice(), "\x12\x34"_bytes);
+    expect_samples(rgb, gray);
+
+    rgb.ancillary.push(
+        { chunk_type("sRGB"_bytes), bytes("\x00"_bytes), ChunkLocation::BeforePalette });
+    auto tagged = optimized_image(rgb);
+    EXPECT_TRUE(tagged.header.color_type == ColorType::Rgb);
+    expect_samples(rgb, tagged);
+
+    auto rgba = test_pixels({ ColorType::Rgba, 16, 4 }, 33, 24, Interlace::None);
+    for (usize i {}; i < rgba.pixels.len(); i += usize(8)) {
+        auto value = (0x812eu + unsigned(i.to_primitive()) * 53u) & 65535u;
+        for (usize c {}; c < usize(6); c += usize(2)) put_sample16(rgba.pixels, i + c, value);
+    }
+    auto gray_alpha = optimized_image(rgba);
+    EXPECT_TRUE(gray_alpha.header.color_type == ColorType::GrayscaleAlpha);
+    expect_samples(rgba, gray_alpha);
+    put_sample16(rgba.pixels, usize(2), 0xaf0e);
+    auto colored = optimized_image(rgba);
+    EXPECT_TRUE(colored.header.color_type == ColorType::Rgba);
+    expect_samples(rgba, colored);
+}
+
+TEST(Png, IndexesExactTruecolorIncludingAlphaAndTransparentRgb) {
+    auto               image = test_pixels({ ColorType::Rgba, 16, 4 }, 71, 55, Interlace::None);
+    rstd::uint32_t     state = 0x47b2fd08;
+    constexpr unsigned colors[][4] {
+        { 9, 17, 43, 0 }, { 18, 33, 71, 0 }, { 18, 33, 71, 255 }, { 239, 37, 134, 117 }
+    };
+    for (usize i {}; i < image.pixels.len(); i += usize(8)) {
+        const auto& color = colors[random_byte(state).to_primitive() & 3u];
+        for (unsigned channel = 0; channel < 4; ++channel)
+            put_sample16(image.pixels, i + usize(channel * 2), color[channel] * 257u);
+    }
+    // A background color outside the pixel palette must remain expressible.
+    image.ancillary.push({ chunk_type("bKGD"_bytes),
+                           bytes("\x25\x25\x76\x76\xad\xad"_bytes),
+                           ChunkLocation::BeforePalette });
+    auto indexed = optimized_image(image);
+    ASSERT_TRUE(indexed.header.color_type == ColorType::Indexed);
+    EXPECT_EQ(indexed.header.bit_depth, u8(4));
+    EXPECT_EQ(indexed.palette.len(), usize(5));
+    ASSERT_EQ(indexed.ancillary.len(), usize(1));
+    auto background = indexed.ancillary[usize(0)].data.as_slice();
+    ASSERT_EQ(background.len(), usize(1));
+    const auto& color = indexed.palette[usize(background[usize(0)].to_primitive())];
+    EXPECT_EQ(color.red, u8(0x25));
+    EXPECT_EQ(color.green, u8(0x76));
+    EXPECT_EQ(color.blue, u8(0xad));
+    expect_samples(image, indexed);
+
+    image.pixels[usize(1)] = image.pixels[usize(0)] ^ u8(1);
+    auto exact_only        = optimized_image(image);
+    EXPECT_TRUE(exact_only.header.color_type == ColorType::Rgba);
+    EXPECT_EQ(exact_only.header.bit_depth, u8(16));
+    expect_samples(image, exact_only);
+}
+
+TEST(Png, UsesAtMost256ExactPaletteEntries) {
+    auto           image = test_pixels({ ColorType::Rgba, 8, 4 }, 251, 83, Interlace::None);
+    rstd::uint32_t state = 0xced6e04a;
+    for (usize i {}; i < image.pixels.len(); i += usize(4)) {
+        auto value                 = unsigned(random_byte(state).to_primitive());
+        image.pixels[i]            = u8(value);
+        image.pixels[i + usize(1)] = sample_byte(value * 103u + 97u);
+        image.pixels[i + usize(2)] = sample_byte(value * 73u + 11u);
+        image.pixels[i + usize(3)] = u8(73);
+    }
+    auto indexed = optimized_image(image);
+    EXPECT_TRUE(indexed.header.color_type == ColorType::Indexed);
+    EXPECT_EQ(indexed.palette.len(), usize(256));
+    expect_samples(image, indexed);
+    image.pixels[usize(3)] = u8(74);
+    auto unchanged_format  = optimized_image(image);
+    EXPECT_TRUE(unchanged_format.header.color_type == ColorType::Rgba);
+    expect_samples(image, unchanged_format);
+}
+
+TEST(Png, DeduplicatesPaletteAndRetainsReferencedBackground) {
+    auto image              = test_pixels({ ColorType::Indexed, 8, 1 }, 73, 31, Interlace::Adam7);
+    image.palette[usize(1)] = lipng::Rgb8(image.palette[usize(0)]);
+    image.palette.push(lipng::Rgb8(image.palette[usize(0)]));
+    image.palette.push({ u8(77), u8(57), u8(11) });
+    image.palette.push({ u8(222), u8(45), u8(92) });
+    image.palette_alpha[usize(0)] = u8(0);
+    image.palette_alpha.push(u8(0));
+    rstd::uint32_t state = 0x477fdc3c;
+    for (usize i {}; i < image.pixels.len(); ++i)
+        image.pixels[i] = u8(random_byte(state).to_primitive() % 3);
+    image.ancillary.push(
+        { chunk_type("bKGD"_bytes), bytes("\x03"_bytes), ChunkLocation::BeforeData });
+    auto reduced = optimized_image(image);
+    EXPECT_EQ(reduced.palette.len(), usize(3));
+    EXPECT_EQ(reduced.header.bit_depth, u8(2));
+    ASSERT_EQ(reduced.ancillary.len(), usize(1));
+    auto background = reduced.ancillary[usize(0)].data.as_slice()[usize(0)].to_primitive();
+    EXPECT_EQ(reduced.palette[usize(background)].red, u8(77));
+    expect_samples(image, reduced);
+}
+
+TEST(Png, PaletteReorderingRemapsHistogramAndBackground) {
+    auto image = test_pixels({ ColorType::Indexed, 8, 1 }, 31, 17, Interlace::None);
+    image.palette.clear();
+    image.palette_alpha.clear();
+    Vec<u8> histogram;
+    for (unsigned i = 0; i < 256; ++i) {
+        image.palette.push({ u8(i), sample_byte(i * 73), sample_byte(i * 37) });
+        image.palette_alpha.push(u8(i == 255 ? 0 : 255));
+        histogram.push(u8(0));
+        histogram.push(u8(i));
+    }
+    rstd::uint32_t state = 0x41a3c77d;
+    for (usize i {}; i < image.pixels.len(); ++i) image.pixels[i] = random_byte(state);
+    image.ancillary.push(
+        { chunk_type("hIST"_bytes), rstd::move(histogram), ChunkLocation::BeforeData });
+    image.ancillary.push(
+        { chunk_type("bKGD"_bytes), bytes("\x15"_bytes), ChunkLocation::BeforeData });
+    auto sorted = optimized_image(image);
+    ASSERT_EQ(sorted.palette.len(), usize(256));
+    EXPECT_EQ(sorted.palette_alpha.as_slice(), "\x00"_bytes);
+    EXPECT_EQ(sorted.palette[usize(0)].red, u8(255));
+    ASSERT_EQ(sorted.ancillary.len(), usize(2));
+    auto frequencies = sorted.ancillary[usize(0)].data.as_slice();
+    ASSERT_EQ(frequencies.len(), usize(512));
+    for (usize i {}; i < usize(256); ++i)
+        EXPECT_EQ(frequencies[i * usize(2) + usize(1)], sorted.palette[i].red);
+    auto background = sorted.ancillary[usize(1)].data.as_slice()[usize(0)].to_primitive();
+    EXPECT_EQ(sorted.palette[usize(background)].red, u8(0x15));
+    expect_samples(image, sorted);
+}
+
+TEST(Png, UsesTransparentColorKeyOnlyForExactBinaryTransparency) {
+    auto           image         = test_pixels({ ColorType::Rgba, 16, 4 }, 41, 17, Interlace::None);
+    rstd::uint32_t state         = 0x72df105a;
+    auto           random_sample = [&]() -> unsigned {
+        auto high = unsigned(random_byte(state).to_primitive());
+        return (high << 8) | random_byte(state).to_primitive();
+    };
+    auto set_pixel = [&](usize i, unsigned r, unsigned a) {
+        put_sample16(image.pixels, i, r);
+        put_sample16(image.pixels, i + usize(2), 0x0385);
+        put_sample16(image.pixels, i + usize(4), 0xb106);
+        put_sample16(image.pixels, i + usize(6), a);
+    };
+    for (usize i {}; i < image.pixels.len(); i += usize(8)) {
+        put_sample16(image.pixels, i, random_sample() | 0x2000u);
+        put_sample16(image.pixels, i + usize(2), random_sample());
+        put_sample16(image.pixels, i + usize(4), random_sample());
+        put_sample16(image.pixels, i + usize(6), 65535);
+        if (random_byte(state).to_primitive() % 11 == 0) set_pixel(i, 0x1023, 0);
+    }
+    set_pixel(usize(0), 0x1023, 0);
+    set_pixel(usize(8), 0x1023, 0);
+    auto keyed = optimized_image(image);
+    EXPECT_TRUE(keyed.header.color_type == ColorType::Rgb);
+    EXPECT_EQ(keyed.header.bit_depth, u8(16));
+    ASSERT_TRUE(keyed.transparent_color.is_some());
+    EXPECT_EQ(keyed.transparent_color->red, u16(0x1023));
+    EXPECT_EQ(keyed.transparent_color->green, u16(0x0385));
+    expect_samples(image, keyed);
+
+    for (auto scenario : { 0u, 1u, 2u }) {
+        set_pixel(usize(8),
+                  scenario == 0 ? 0x1024 : 0x1023,
+                  scenario == 1   ? 65535
+                  : scenario == 2 ? 17
+                                  : 0);
+        auto kept = optimized_image(image);
+        EXPECT_TRUE(kept.header.color_type == ColorType::Rgba);
+        expect_samples(image, kept);
+    }
+
+    auto gray = test_pixels({ ColorType::GrayscaleAlpha, 16, 2 }, 41, 13, Interlace::None);
+    for (usize i {}; i < gray.pixels.len(); i += usize(4)) {
+        auto transparent = random_byte(state).to_primitive() % 11 == 0;
+        put_sample16(gray.pixels, i, transparent ? 0x1405u : random_sample() | 0x2000u);
+        put_sample16(gray.pixels, i + usize(2), transparent ? 0 : 65535);
+    }
+    put_sample16(gray.pixels, usize(0), 0x1405);
+    put_sample16(gray.pixels, usize(2), 0);
+    auto gray_key = optimized_image(gray);
+    EXPECT_TRUE(gray_key.header.color_type == ColorType::Grayscale);
+    ASSERT_TRUE(gray_key.transparent_color.is_some());
+    EXPECT_EQ(gray_key.transparent_color->red, u16(0x1405));
+    expect_samples(gray, gray_key);
+}
+
+TEST(Png, SwitchesStaticInterlaceInBothDirections) {
+    auto image          = test_pixels({ ColorType::Indexed, 2, 1 }, 13, 9, Interlace::None);
+    auto original       = lipng::encode(image).unwrap();
+    auto requested      = lipng::OptimizeOptions {};
+    requested.reduce    = false;
+    requested.interlace = InterlacePolicy::Adam7;
+    auto adam7          = lipng::optimize(original.as_slice(), requested).unwrap();
+    auto decoded        = lipng::decode(adam7.as_slice()).unwrap();
+    EXPECT_TRUE(decoded.header.interlace == Interlace::Adam7);
+    expect_samples(image, decoded);
+
+    requested.interlace = InterlacePolicy::Preserve;
+    auto preserved      = lipng::optimize(adam7.as_slice(), requested).unwrap();
+    EXPECT_TRUE(lipng::Decoder::open(preserved.as_slice()).unwrap().info().interlace ==
+                Interlace::Adam7);
+
+    requested.interlace = InterlacePolicy::NonInterlaced;
+    auto ordinary       = lipng::optimize(adam7.as_slice(), requested).unwrap();
+    auto linear         = lipng::decode(ordinary.as_slice()).unwrap();
+    EXPECT_TRUE(linear.header.interlace == Interlace::None);
+    expect_samples(image, linear);
+
+    auto very_narrow      = test_pixels({ ColorType::Indexed, 2, 1 }, 2, 1, Interlace::None);
+    auto small            = stored_png(very_narrow);
+    requested.interlace   = InterlacePolicy::Adam7;
+    requested.compression = licompto::Compression::None;
+    auto expanded         = lipng::optimize(small.as_slice(), requested).unwrap();
+    EXPECT_GT(expanded.len(), small.len());
+    auto expanded_image = lipng::decode(expanded.as_slice()).unwrap();
+    EXPECT_TRUE(expanded_image.header.interlace == Interlace::Adam7);
+    expect_samples(very_narrow, expanded_image);
+    requested.limits.max_image_bytes = usize(2);
+    auto limited                     = lipng::optimize(small.as_slice(), requested);
+    ASSERT_TRUE(limited.is_err());
+    EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }

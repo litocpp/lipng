@@ -15,34 +15,13 @@ constexpr array<u8, 8> signature { u8(137), u8('P'), u8('N'), u8('G'),
                                    u8(13),  u8(10),  u8(26),  u8(10) };
 constexpr uint32_t     max_chunk_length = 0x7fffffff;
 
-constexpr auto tag(const char (&name)[5]) noexcept -> uint32_t {
-    return (uint32_t(name[0]) << 24) | (uint32_t(name[1]) << 16) | (uint32_t(name[2]) << 8) |
-           uint32_t(name[3]);
-}
-
 auto subspan(slice<u8> bytes, usize start, usize length) noexcept -> slice<u8> {
     return slice<u8>::from_raw_parts(bytes.as_raw_ptr() + start.to_primitive(), length);
-}
-
-auto read_u32(slice<u8> bytes, usize start) noexcept -> uint32_t {
-    uint32_t value = 0;
-    for (usize i {}; i < usize(4); ++i) value = (value << 8) | bytes[start + i].to_primitive();
-    return value;
-}
-
-auto read_u16(slice<u8> bytes, usize start) noexcept -> u16 {
-    return u16((unsigned(bytes[start].to_primitive()) << 8) |
-               bytes[start + usize(1)].to_primitive());
 }
 
 auto put_u32(Vec<u8>& bytes, uint32_t value) -> void {
     auto encoded = u32(value).to_be_bytes();
     bytes.extend_from_slice(encoded.as_slice());
-}
-
-auto put_u16(Vec<u8>& bytes, u16 value) -> void {
-    bytes.push(u8(value.to_primitive() >> 8));
-    bytes.push(u8(value.to_primitive() & 255u));
 }
 
 auto chunk_name(uint32_t kind) noexcept -> array<u8, 4> {

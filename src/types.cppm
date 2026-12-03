@@ -113,10 +113,20 @@ struct EncodeOptions {
     usize                 max_output_bytes { ~rstd::size_t(0) };
 };
 
+enum class InterlacePolicy
+{
+    Auto, // Try deinterlacing Adam7 input when reductions are enabled.
+    Preserve,
+    NonInterlaced,
+    Adam7
+};
+
 struct OptimizeOptions {
     DecodeLimits          limits;
     licompto::Compression compression = licompto::Compression::Best;
     bool                  reduce      = true;
+    // Explicit output layouts can require rewriting to a larger file.
+    InterlacePolicy interlace = InterlacePolicy::Auto;
 };
 } // namespace lipng
 
