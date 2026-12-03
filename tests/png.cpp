@@ -727,3 +727,50 @@ TEST(Png, SwitchesStaticInterlaceInBothDirections) {
     ASSERT_TRUE(limited.is_err());
     EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }
+
+TEST(Png, ExportsSharedPixelsFromPackedPaletteAndGrayscale) {
+    lipng::Image indexed;
+    indexed.header = { u32(3), u32(1), ColorType::Indexed, u8(2), Interlace::None };
+    indexed.pixels = bytes("\x18"_bytes);
+    indexed.palette.push({ u8(0x11), u8(0x22), u8(0x33) });
+    indexed.palette.push({ u8(0x44), u8(0x55), u8(0x66) });
+    indexed.palette.push({ u8(0x77), u8(0x88), u8(0x99) });
+    indexed.palette_alpha = bytes("\x00\x7f"_bytes);
+    auto pixels           = lipng::to_pixels(indexed).unwrap();
+    EXPECT_TRUE(pixels.format() == licolor::PixelFormat::Rgba8);
+    EXPECT_EQ(pixels.stride(), usize(12));
+    EXPECT_EQ(pixels.bytes(), "\x11\x22\x33\x00\x44\x55\x66\x7f\x77\x88\x99\xff"_bytes);
+
+    lipng::Image gray;
+    gray.header            = { u32(3), u32(1), ColorType::Grayscale, u8(2), Interlace::None };
+    gray.pixels            = bytes("\x34"_bytes);
+    gray.transparent_color = Some(lipng::TransparentColor { u16(1), {}, {} });
+    auto expanded          = lipng::to_pixels(gray).unwrap();
+    EXPECT_TRUE(expanded.format() == licolor::PixelFormat::GrayAlpha8);
+    EXPECT_EQ(expanded.bytes(), "\x00\xff\xff\xff\x55\x00"_bytes);
+}
+
+TEST(Png, SharedPixelsPreserveSixteenBitChannels) {
+    lipng::Image image;
+    image.header = { u32(2), u32(1), ColorType::Rgb, u8(16), Interlace::None };
+    image.pixels = bytes("\x12\x34\x56\x78\x9a\xbc\x12\x35\x56\x78\x9a\xbc"_bytes);
+    image.transparent_color =
+        Some(lipng::TransparentColor { u16(0x1234), u16(0x5678), u16(0x9abc) });
+    auto pixels = lipng::to_pixels(image).unwrap();
+    EXPECT_TRUE(pixels.format() == licolor::PixelFormat::Rgba16);
+    EXPECT_EQ(pixels.stride(), usize(16));
+    EXPECT_EQ(pixels.bytes(),
+              "\x12\x34\x56\x78\x9a\xbc\x00\x00\x12\x35\x56\x78\x9a\xbc\xff\xff"_bytes);
+    auto limited = lipng::to_pixels(image, usize(15));
+    ASSERT_TRUE(limited.is_err());
+    EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
+    image.transparent_color = None();
+    auto direct             = lipng::to_pixels(image).unwrap();
+    EXPECT_TRUE(direct.format() == licolor::PixelFormat::Rgb16);
+    EXPECT_EQ(direct.bytes(), image.pixels.as_slice());
+    auto moved = rstd::move(direct);
+    EXPECT_EQ(moved.bytes(), image.pixels.as_slice());
+    EXPECT_EQ(direct.view().width, u32());
+    EXPECT_EQ(direct.view().stride, usize());
+    EXPECT_TRUE(direct.view().bytes.is_empty());
+}

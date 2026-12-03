@@ -266,7 +266,7 @@ auto write_transparency(PngWriter& writer, const Image& image) -> PngResult<empt
     return writer.chunk(tag("tRNS"), data.as_slice());
 }
 
-auto validate_image(const Image& image, const Layout& layout) -> PngResult<empty> {
+auto validate_sample_layout(const Image& image, const Layout& layout) -> PngResult<empty> {
     const auto& header = image.header;
     if (image.pixels.len() != layout.pixel_bytes ||
         (header.color_type == ColorType::Indexed && image.palette.is_empty()) ||
@@ -276,6 +276,12 @@ auto validate_image(const Image& image, const Layout& layout) -> PngResult<empty
         (image.transparent_color.is_some() &&
          ! transparent_color_valid(header, *image.transparent_color)))
         return Err(Error::InvalidData());
+    return Ok(empty {});
+}
+
+auto validate_image(const Image& image, const Layout& layout) -> PngResult<empty> {
+    auto samples = validate_sample_layout(image, layout);
+    if (samples.is_err()) return Err(samples.unwrap_err());
     uint32_t seen = 0;
     for (const auto& chunk : image.ancillary) {
         auto kind = read_u32(chunk.type.as_slice(), usize());
@@ -515,5 +521,118 @@ auto encode(const Image& image, EncodeOptions options) -> PngResult<Vec<u8>> {
     auto ended = writer.chunk(tag("IEND"), {});
     if (ended.is_err()) return Err(ended.unwrap_err());
     return Ok(rstd::move(writer).into_bytes());
+}
+namespace
+{
+auto expanded_format(bool gray, bool alpha, unsigned depth) noexcept -> licolor::PixelFormat {
+    using licolor::PixelFormat;
+    if (depth == 16) {
+        if (gray) return alpha ? PixelFormat::GrayAlpha16 : PixelFormat::Gray16;
+        return alpha ? PixelFormat::Rgba16 : PixelFormat::Rgb16;
+    }
+    if (gray) return alpha ? PixelFormat::GrayAlpha8 : PixelFormat::Gray8;
+    return alpha ? PixelFormat::Rgba8 : PixelFormat::Rgb8;
+}
+
+auto pixel_buffer_error(licolor::PixelError error) -> Error {
+    switch (error) {
+    case licolor::PixelError::Allocation: return Error::Allocation();
+    case licolor::PixelError::LimitExceeded: return Error::LimitExceeded();
+    default: return Error::InvalidData();
+    }
+}
+
+void expand_indexed(const Image& image, const Layout& layout, licolor::PixelBuffer& output) {
+    bool  alpha  = ! image.palette_alpha.is_empty();
+    auto  width  = image.header.width.to_primitive();
+    auto  height = image.header.height.to_primitive();
+    auto  depth  = image.header.bit_depth.to_primitive();
+    auto* input  = image.pixels.as_slice().as_raw_ptr();
+    auto* pixels = output.bytes_mut().as_raw_ptr();
+    for (rstd::size_t y = 0; y < height; ++y) {
+        auto* row = input + y * layout.row_bytes.to_primitive();
+        for (rstd::size_t x = 0; x < width; ++x) {
+            auto        index = usize(packed_sample(row, x, depth));
+            const auto& color = image.palette[index];
+            *pixels++         = static_cast<rstd::byte>(color.red.to_primitive());
+            *pixels++         = static_cast<rstd::byte>(color.green.to_primitive());
+            *pixels++         = static_cast<rstd::byte>(color.blue.to_primitive());
+            if (alpha) {
+                auto value =
+                    index < image.palette_alpha.len() ? image.palette_alpha[index] : u8(255);
+                *pixels++ = static_cast<rstd::byte>(value.to_primitive());
+            }
+        }
+    }
+}
+
+void expand_direct(const Image&          image,
+                   const Layout&         layout,
+                   licolor::PixelBuffer& output,
+                   unsigned              target_depth) {
+    auto depth       = unsigned(image.header.bit_depth.to_primitive());
+    auto transparent = image.transparent_color.is_some();
+    if (depth == target_depth && ! transparent) {
+        rstd::mem::memcpy(output.bytes_mut().as_raw_ptr(),
+                          image.pixels.as_slice().as_raw_ptr(),
+                          layout.pixel_bytes);
+        return;
+    }
+    auto  gray     = is_grayscale(image.header.color_type);
+    auto  channels = gray ? 1u : 3u;
+    auto  stride   = usize(output.stride()).to_primitive();
+    auto  scale    = sample_max(target_depth) / sample_max(depth);
+    auto  width    = image.header.width.to_primitive();
+    auto  height   = image.header.height.to_primitive();
+    auto* input    = image.pixels.as_slice().as_raw_ptr();
+    auto* pixels   = output.bytes_mut().as_raw_ptr();
+    for (rstd::size_t y = 0; y < height; ++y) {
+        auto* row    = input + y * layout.row_bytes.to_primitive();
+        auto* target = pixels + y * stride;
+        for (rstd::size_t x = 0; x < width; ++x) {
+            auto read  = x * channels;
+            auto write = x * (channels + unsigned(transparent));
+            auto r     = read_sample(row, read, depth);
+            write_sample(target, write, target_depth, r * scale);
+            auto matches = transparent && image.transparent_color->red == u16(r);
+            if (! gray) {
+                auto g = read_sample(row, read + 1, depth);
+                auto b = read_sample(row, read + 2, depth);
+                write_sample(target, write + 1, target_depth, g * scale);
+                write_sample(target, write + 2, target_depth, b * scale);
+                matches = matches && image.transparent_color->green == u16(g) &&
+                          image.transparent_color->blue == u16(b);
+            }
+            if (transparent)
+                write_sample(
+                    target, write + channels, target_depth, matches ? 0 : sample_max(target_depth));
+        }
+    }
+}
+} // namespace
+
+auto to_pixels(const Image& image, usize max_output_bytes) -> PngResult<licolor::PixelBuffer> {
+    auto geometry = make_layout(image.header, usize(~rstd::size_t(0)));
+    if (geometry.is_err()) return Err(geometry.unwrap_err());
+    auto layout = geometry.unwrap();
+    auto valid  = validate_sample_layout(image, layout);
+    if (valid.is_err()) return Err(valid.unwrap_err());
+    auto indices = validate_indices(image, layout);
+    if (indices.is_err()) return Err(indices.unwrap_err());
+
+    auto color = image.header.color_type;
+    auto alpha =
+        has_alpha(color) || image.transparent_color.is_some() || ! image.palette_alpha.is_empty();
+    auto depth  = image.header.bit_depth == u8(16) ? 16u : 8u;
+    auto format = expanded_format(is_grayscale(color), alpha, depth);
+    auto pixels = licolor::PixelBuffer::make(
+        image.header.width, image.header.height, format, max_output_bytes);
+    if (pixels.is_err()) return Err(pixel_buffer_error(pixels.unwrap_err()));
+    auto output = pixels.unwrap();
+    if (color == ColorType::Indexed)
+        expand_indexed(image, layout, output);
+    else
+        expand_direct(image, layout, output, depth);
+    return Ok(rstd::move(output));
 }
 } // namespace lipng

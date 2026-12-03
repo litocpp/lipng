@@ -57,20 +57,6 @@ auto pixel_from_key(TransparentColor color, unsigned scale) noexcept -> Pixel {
              0 };
 }
 
-auto sample(const byte* row, size_t component, unsigned depth) noexcept -> unsigned {
-    if (depth == 16) return (unsigned(row[component * 2]) << 8) | unsigned(row[component * 2 + 1]);
-    return packed_sample(row, component, depth);
-}
-
-void set_sample(byte* row, size_t component, unsigned depth, unsigned value) noexcept {
-    if (depth == 16) {
-        row[component * 2]     = static_cast<byte>(value >> 8);
-        row[component * 2 + 1] = static_cast<byte>(value & 255);
-    } else {
-        set_packed_sample(row, component, depth, value);
-    }
-}
-
 struct DirectPixels {
     Rows          rows;
     unsigned      depth;
@@ -95,14 +81,14 @@ struct DirectPixels {
     auto read(const byte* row, size_t x) const noexcept -> Pixel {
         auto  colors = gray ? 1u : 3u;
         auto  start  = x * (colors + unsigned(alpha));
-        auto  red    = sample(row, start, depth) * scale;
+        auto  red    = read_sample(row, start, depth) * scale;
         Pixel pixel { red, red, red, 65535 };
         if (! gray) {
-            pixel.green = sample(row, start + 1, depth) * scale;
-            pixel.blue  = sample(row, start + 2, depth) * scale;
+            pixel.green = read_sample(row, start + 1, depth) * scale;
+            pixel.blue  = read_sample(row, start + 2, depth) * scale;
         }
         if (alpha)
-            pixel.alpha = sample(row, start + colors, depth) * scale;
+            pixel.alpha = read_sample(row, start + colors, depth) * scale;
         else if (key.is_some() && pixel.same_color(*key))
             pixel.alpha = 0;
         return pixel;
@@ -206,12 +192,12 @@ auto make_direct(const Image&          source,
     pixels.visit([&](Pixel pixel, size_t x, size_t y) {
         auto row = data + y * stride;
         auto i   = x * (colors + unsigned(alpha));
-        set_sample(row, i, depth, pixel.red / scale);
+        write_sample(row, i, depth, pixel.red / scale);
         if (! gray) {
-            set_sample(row, i + 1, depth, pixel.green / scale);
-            set_sample(row, i + 2, depth, pixel.blue / scale);
+            write_sample(row, i + 1, depth, pixel.green / scale);
+            write_sample(row, i + 2, depth, pixel.blue / scale);
         }
-        if (alpha) set_sample(row, i + colors, depth, pixel.alpha / scale);
+        if (alpha) write_sample(row, i + colors, depth, pixel.alpha / scale);
         return true;
     });
     return Ok(Some(rstd::move(output)));

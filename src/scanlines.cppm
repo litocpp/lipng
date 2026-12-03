@@ -43,6 +43,24 @@ void set_packed_sample(rstd::byte* row, rstd::size_t x, unsigned bits, unsigned 
                                                       ((sample << shift) & mask));
 }
 
+auto read_sample(const rstd::byte* row, rstd::size_t component, unsigned depth) noexcept
+    -> unsigned {
+    if (depth == 16) return (unsigned(row[component * 2]) << 8) | unsigned(row[component * 2 + 1]);
+    return packed_sample(row, component, depth);
+}
+
+void write_sample(rstd::byte*  row,
+                  rstd::size_t component,
+                  unsigned     depth,
+                  unsigned     value) noexcept {
+    if (depth == 16) {
+        row[component * 2]     = static_cast<rstd::byte>(value >> 8);
+        row[component * 2 + 1] = static_cast<rstd::byte>(value & 255);
+    } else {
+        set_packed_sample(row, component, depth, value);
+    }
+}
+
 namespace
 {
 using rstd::byte;

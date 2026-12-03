@@ -3,6 +3,7 @@ module;
 export module lipng:types;
 export import rstd;
 export import licompto;
+export import licolor;
 
 using namespace rstd::prelude;
 
@@ -67,9 +68,7 @@ struct Header {
     Interlace interlace = Interlace::None;
 };
 
-struct Rgb8 {
-    u8 red {}, green {}, blue {};
-};
+using licolor::Rgb8;
 
 struct TransparentColor {
     u16 red {}, green {}, blue {};

@@ -21,6 +21,7 @@ rtti = false
 rstd-std = { version = "0.1.11", pub = true }
 licompto = { version = "0.1.0", pub = true }
 licrypto = { version = "0.2.2" }
+licolor = { version = "0.1.0", pub = true }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.11" }
