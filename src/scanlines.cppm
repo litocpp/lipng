@@ -28,34 +28,34 @@ constexpr auto sample_scale(unsigned depth) noexcept -> unsigned {
     return 65535u / sample_max(depth);
 }
 
-auto packed_sample(const rstd::byte* row, rstd::size_t x, unsigned bits) noexcept -> unsigned {
+auto packed_sample(slice<u8> row, rstd::size_t x, unsigned bits) noexcept -> unsigned {
     const unsigned per_byte = 8 / bits;
     const auto     shift    = static_cast<unsigned>(per_byte - 1 - x % per_byte) * bits;
-    return (static_cast<unsigned>(row[x / per_byte]) >> shift) & ((1u << bits) - 1);
+    return (unsigned(row[usize(x / per_byte)].to_primitive()) >> shift) & ((1u << bits) - 1);
 }
 
-void set_packed_sample(rstd::byte* row, rstd::size_t x, unsigned bits, unsigned sample) noexcept {
+void set_packed_sample(mut_ref<u8[]> row, rstd::size_t x, unsigned bits, unsigned sample) noexcept {
     const unsigned per_byte = 8 / bits;
     const auto     shift    = static_cast<unsigned>(per_byte - 1 - x % per_byte) * bits;
     const auto     mask     = ((1u << bits) - 1) << shift;
-    auto&          value    = row[x / per_byte];
-    value                   = static_cast<rstd::byte>((static_cast<unsigned>(value) & ~mask) |
-                                                      ((sample << shift) & mask));
+    auto           value    = row[usize(x / per_byte)];
+    value = u8((unsigned(value.get().to_primitive()) & ~mask) | ((sample << shift) & mask));
 }
 
-auto read_sample(const rstd::byte* row, rstd::size_t component, unsigned depth) noexcept
-    -> unsigned {
-    if (depth == 16) return (unsigned(row[component * 2]) << 8) | unsigned(row[component * 2 + 1]);
+auto read_sample(slice<u8> row, rstd::size_t component, unsigned depth) noexcept -> unsigned {
+    if (depth == 16)
+        return (unsigned(row[usize(component * 2)].to_primitive()) << 8) |
+               unsigned(row[usize(component * 2 + 1)].to_primitive());
     return packed_sample(row, component, depth);
 }
 
-void write_sample(rstd::byte*  row,
-                  rstd::size_t component,
-                  unsigned     depth,
-                  unsigned     value) noexcept {
+void write_sample(mut_ref<u8[]> row,
+                  rstd::size_t  component,
+                  unsigned      depth,
+                  unsigned      value) noexcept {
     if (depth == 16) {
-        row[component * 2]     = static_cast<rstd::byte>(value >> 8);
-        row[component * 2 + 1] = static_cast<rstd::byte>(value & 255);
+        row[usize(component * 2)]     = u8(value >> 8);
+        row[usize(component * 2 + 1)] = u8(value & 255);
     } else {
         set_packed_sample(row, component, depth, value);
     }
@@ -63,7 +63,6 @@ void write_sample(rstd::byte*  row,
 
 namespace
 {
-using rstd::byte;
 using rstd::size_t;
 using rstd::uint64_t;
 
@@ -71,13 +70,13 @@ struct Pass {
     unsigned x, y, dx, dy;
 };
 
-constexpr Pass sequential[] = { { 0, 0, 1, 1 } };
-constexpr Pass adam7[]      = { { 0, 0, 8, 8 }, { 4, 0, 8, 8 }, { 0, 4, 4, 8 }, { 2, 0, 4, 4 },
-                                { 0, 2, 2, 4 }, { 1, 0, 2, 2 }, { 0, 1, 1, 2 } };
+constexpr array<Pass, 1> sequential { Pass { 0, 0, 1, 1 } };
+constexpr array<Pass, 7> adam7 { Pass { 0, 0, 8, 8 }, Pass { 4, 0, 8, 8 }, Pass { 0, 4, 4, 8 },
+                                 Pass { 2, 0, 4, 4 }, Pass { 0, 2, 2, 4 }, Pass { 1, 0, 2, 2 },
+                                 Pass { 0, 1, 1, 2 } };
 
 auto passes(Interlace interlace) -> slice<Pass> {
-    if (interlace == Interlace::None) return slice<Pass>::from_raw_parts(sequential, usize(1));
-    return slice<Pass>::from_raw_parts(adam7, usize(7));
+    return interlace == Interlace::None ? sequential.as_slice() : adam7.as_slice();
 }
 
 auto pass_extent(size_t full, unsigned first, unsigned stride) -> size_t {
@@ -100,18 +99,19 @@ auto channels(ColorType type, unsigned depth) -> unsigned {
     return 0;
 }
 
-void transfer_columns(const byte* source,
-                      byte*       dest,
-                      size_t      count,
-                      unsigned    bits,
-                      const Pass& pass,
-                      bool        gather) {
+void transfer_columns(slice<u8>     source,
+                      mut_ref<u8[]> dest,
+                      size_t        count,
+                      unsigned      bits,
+                      const Pass&   pass,
+                      bool          gather) {
     size_t     source_x    = gather ? pass.x : 0;
     size_t     dest_x      = gather ? 0 : pass.x;
     const auto source_step = gather ? pass.dx : 1;
     const auto dest_step   = gather ? 1 : pass.dx;
     if (bits < 8) {
-        if (gather) rstd::mem::memset(dest, u8(), usize(row_bytes_for(count, bits)));
+        if (gather)
+            for (usize i {}; i < usize(row_bytes_for(count, bits)); ++i) dest[i] = u8();
         for (size_t i = 0; i < count; ++i, source_x += source_step, dest_x += dest_step) {
             set_packed_sample(dest, dest_x, bits, packed_sample(source, source_x, bits));
         }
@@ -120,8 +120,8 @@ void transfer_columns(const byte* source,
     const auto pixel_bytes = bits / 8;
     for (size_t i = 0; i < count; ++i, source_x += source_step, dest_x += dest_step) {
         for (unsigned channel_byte = 0; channel_byte < pixel_bytes; ++channel_byte) {
-            dest[dest_x * pixel_bytes + channel_byte] =
-                source[source_x * pixel_bytes + channel_byte];
+            dest[usize(dest_x * pixel_bytes + channel_byte)] =
+                source[usize(source_x * pixel_bytes + channel_byte)];
         }
     }
 }
@@ -139,20 +139,18 @@ auto paeth(int left, int up, int top_left) -> unsigned {
     return up_distance <= top_left_distance ? up : top_left;
 }
 
-auto predict(Filter      filter,
-             const byte* current,
-             const byte* previous,
-             size_t      i,
-             unsigned    pixel_bytes) -> unsigned {
-    const auto left = i < pixel_bytes ? 0 : static_cast<unsigned>(current[i - pixel_bytes]);
-    const auto up   = previous ? static_cast<unsigned>(previous[i]) : 0;
+auto predict(Filter filter, slice<u8> current, slice<u8> previous, usize i, usize pixel_bytes)
+    -> unsigned {
+    const auto left = i < pixel_bytes ? 0 : unsigned(current[i - pixel_bytes].to_primitive());
+    const auto up   = previous.is_empty() ? 0 : unsigned(previous[i].to_primitive());
     switch (filter) {
     case Filter::Sub: return left;
     case Filter::Up: return up;
     case Filter::Average: return (left + up) / 2;
     case Filter::Paeth: {
-        const auto top_left =
-            previous && i >= pixel_bytes ? static_cast<unsigned>(previous[i - pixel_bytes]) : 0;
+        const auto top_left = ! previous.is_empty() && i >= pixel_bytes
+                                  ? unsigned(previous[i - pixel_bytes].to_primitive())
+                                  : 0;
         return paeth(left, up, top_left);
     }
     default: return 0;
@@ -161,52 +159,50 @@ auto predict(Filter      filter,
 
 } // namespace
 
-void filter_row(Filter      filter,
-                const byte* current,
-                const byte* previous,
-                byte*       dest,
-                size_t      length,
-                unsigned    pixel_bytes) {
+void filter_row(Filter        filter,
+                slice<u8>     current,
+                slice<u8>     previous,
+                mut_ref<u8[]> dest,
+                usize         pixel_bytes) {
     if (filter == Filter::None) {
-        rstd::mem::memcpy(dest, current, usize(length));
+        rstd::slice_::copy_from_slice(dest, current);
         return;
     }
-    for (size_t i = 0; i < length; ++i) {
-        const auto residual =
-            static_cast<unsigned>(current[i]) - predict(filter, current, previous, i, pixel_bytes);
-        dest[i] = static_cast<byte>(residual & 255);
+    for (usize i {}; i < current.len(); ++i) {
+        const auto residual = unsigned(current[i].to_primitive()) -
+                              predict(filter, current, previous, i, pixel_bytes);
+        dest[i]             = u8(residual & 255);
     }
 }
 
 namespace
 {
-auto score(const byte* residuals, size_t length) -> uint64_t {
+auto score(slice<u8> residuals) -> uint64_t {
     uint64_t total = 0;
-    for (size_t i = 0; i < length; ++i) {
-        const auto value = static_cast<unsigned>(residuals[i]);
+    for (const auto byte : residuals) {
+        const auto value = unsigned(byte.to_primitive());
         total += value <= 128 ? value : 256 - value;
     }
     return total;
 }
 } // namespace
 
-auto filter_adaptive(const byte* current,
-                     const byte* previous,
-                     byte*       dest,
-                     byte*       trial,
-                     size_t      length,
-                     unsigned    pixel_bytes) -> Filter {
+auto filter_adaptive(slice<u8>     current,
+                     slice<u8>     previous,
+                     mut_ref<u8[]> dest,
+                     mut_ref<u8[]> trial,
+                     usize         pixel_bytes) -> Filter {
     auto best = Filter::None;
-    filter_row(best, current, previous, dest, length, pixel_bytes);
-    auto             best_score = score(dest, length);
+    filter_row(best, current, previous, dest, pixel_bytes);
+    auto             best_score = score(dest.as_ref());
     constexpr Filter choices[]  = { Filter::Sub, Filter::Up, Filter::Average, Filter::Paeth };
     for (auto candidate : choices) {
-        filter_row(candidate, current, previous, trial, length, pixel_bytes);
-        const auto trial_score = score(trial, length);
+        filter_row(candidate, current, previous, trial, pixel_bytes);
+        const auto trial_score = score(trial.as_ref());
         if (trial_score < best_score) {
             best       = candidate;
             best_score = trial_score;
-            rstd::mem::memcpy(dest, trial, usize(length));
+            rstd::slice_::copy_from_slice(dest, trial.as_ref());
         }
     }
     return best;
@@ -218,21 +214,20 @@ auto size_buffer(Vec<u8>& buffer, usize size) -> bool {
     return true;
 }
 
-auto unfilter_row(Filter            filter,
-                  const rstd::byte* input,
-                  rstd::byte*       output,
-                  const rstd::byte* previous,
-                  rstd::size_t      length,
-                  unsigned          pixel_bytes) -> PngResult<empty> {
+auto unfilter_row(Filter        filter,
+                  slice<u8>     input,
+                  mut_ref<u8[]> output,
+                  slice<u8>     previous,
+                  usize         pixel_bytes) -> PngResult<empty> {
     if (static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Paeth))
         return Err(Error::InvalidData());
     if (filter == Filter::None) {
-        if (input != output) rstd::mem::memcpy(output, input, usize(length));
+        if (input.as_raw_ptr() != output.as_raw_ptr()) rstd::slice_::copy_from_slice(output, input);
     } else {
-        for (rstd::size_t i = 0; i < length; ++i) {
-            auto value = static_cast<unsigned>(input[i]);
-            output[i]  = static_cast<rstd::byte>(
-                (value + predict(filter, output, previous, i, pixel_bytes)) & 255);
+        for (usize i {}; i < input.len(); ++i) {
+            const auto value = unsigned(input[i].to_primitive());
+            output[i] =
+                u8((value + predict(filter, output.as_ref(), previous, i, pixel_bytes)) & 255);
         }
     }
     return Ok(empty {});
@@ -268,46 +263,51 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
     if (image.pixels.len() != layout.pixel_bytes ||
         static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Adaptive))
         return Err(Error::InvalidData());
-    Vec<u8> output;
-    Vec<u8> trial;
-    Vec<u8> rows[2];
+    Vec<u8>           output;
+    Vec<u8>           trial;
+    array<Vec<u8>, 2> rows;
     if (! size_buffer(output, layout.inflated_bytes) ||
         (filter == Filter::Adaptive && ! size_buffer(trial, layout.row_bytes)) ||
         (image.header.interlace == Interlace::Adam7 &&
-         (! size_buffer(rows[0], layout.row_bytes) || ! size_buffer(rows[1], layout.row_bytes))))
+         (! size_buffer(rows[usize()], layout.row_bytes) ||
+          ! size_buffer(rows[usize(1)], layout.row_bytes))))
         return Err(Error::Allocation());
 
-    const auto     width       = image.header.width.to_primitive();
-    const auto     height      = image.header.height.to_primitive();
-    const auto     stride      = layout.row_bytes.to_primitive();
-    const unsigned pixel_bytes = (layout.bits_per_pixel + 7) / 8;
-    auto*          next        = output.as_mut_slice().as_raw_ptr();
-    const auto*    pixels      = image.pixels.as_slice().as_raw_ptr();
-    auto*          try_row     = trial.as_mut_slice().as_raw_ptr();
+    {
+        const auto width       = image.header.width.to_primitive();
+        const auto height      = image.header.height.to_primitive();
+        const auto stride      = layout.row_bytes;
+        const auto pixel_bytes = usize((layout.bits_per_pixel + 7) / 8);
+        auto       encoded     = output.deref_mut();
+        const auto pixels      = image.pixels.as_slice();
+        auto       scratch     = trial.deref_mut();
+        usize      next {};
 
-    for (const auto& pass : passes(image.header.interlace)) {
-        const auto columns = pass_extent(width, pass.x, pass.dx);
-        if (! columns) continue;
-        const auto  length     = static_cast<size_t>(row_bytes_for(columns, layout.bits_per_pixel));
-        const byte* previous   = nullptr;
-        size_t      row_number = 0;
-        for (size_t y = pass.y; y < height; y += pass.dy, ++row_number) {
-            const auto* current = pixels + y * stride;
-            if (pass.dx != 1) {
-                auto* gathered = rows[row_number % 2].as_mut_slice().as_raw_ptr();
-                transfer_columns(current, gathered, columns, layout.bits_per_pixel, pass, true);
-                current = gathered;
+        for (const auto& pass : passes(image.header.interlace)) {
+            const auto columns = pass_extent(width, pass.x, pass.dx);
+            if (! columns) continue;
+            const auto length = usize(row_bytes_for(columns, layout.bits_per_pixel));
+            slice<u8>  previous;
+            usize      slot {};
+            for (size_t y = pass.y; y < height; y += pass.dy) {
+                auto current = pixels.subslice(usize(y) * stride, stride);
+                if (pass.dx != 1) {
+                    auto gathered = rows[slot].deref_mut().subslice(usize(), length);
+                    transfer_columns(current, gathered, columns, layout.bits_per_pixel, pass, true);
+                    current = gathered.as_ref();
+                }
+                auto payload  = encoded.subslice(next + usize(1), length);
+                auto selected = filter;
+                if (selected == Filter::Adaptive)
+                    selected = filter_adaptive(
+                        current, previous, payload, scratch.subslice(usize(), length), pixel_bytes);
+                else
+                    filter_row(selected, current, previous, payload, pixel_bytes);
+                encoded[next] = u8(static_cast<unsigned>(selected));
+                next += length + usize(1);
+                previous = current;
+                slot     = usize(1) - slot;
             }
-            auto selected = filter;
-            if (selected == Filter::Adaptive) {
-                selected =
-                    filter_adaptive(current, previous, next + 1, try_row, length, pixel_bytes);
-            } else {
-                filter_row(selected, current, previous, next + 1, length, pixel_bytes);
-            }
-            *next = static_cast<byte>(selected);
-            next += length + 1;
-            previous = current;
         }
     }
     return Ok(rstd::move(output));
@@ -316,36 +316,45 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
 auto unpack_scanlines(const Header& header, const Layout& layout, slice<u8> filtered)
     -> PngResult<Vec<u8>> {
     if (filtered.len() != layout.inflated_bytes) return Err(Error::InvalidData());
-    Vec<u8> output;
-    Vec<u8> rows[2];
+    Vec<u8>           output;
+    array<Vec<u8>, 2> rows;
     if (! size_buffer(output, layout.pixel_bytes) ||
-        (header.interlace == Interlace::Adam7 &&
-         (! size_buffer(rows[0], layout.row_bytes) || ! size_buffer(rows[1], layout.row_bytes))))
+        (header.interlace == Interlace::Adam7 && (! size_buffer(rows[usize()], layout.row_bytes) ||
+                                                  ! size_buffer(rows[usize(1)], layout.row_bytes))))
         return Err(Error::Allocation());
 
-    const auto     width       = header.width.to_primitive();
-    const auto     height      = header.height.to_primitive();
-    const auto     stride      = layout.row_bytes.to_primitive();
-    const unsigned pixel_bytes = (layout.bits_per_pixel + 7) / 8;
-    const auto*    next        = filtered.as_raw_ptr();
-    auto*          pixels      = output.as_mut_slice().as_raw_ptr();
+    {
+        const auto width       = header.width.to_primitive();
+        const auto height      = header.height.to_primitive();
+        const auto stride      = layout.row_bytes;
+        const auto pixel_bytes = usize((layout.bits_per_pixel + 7) / 8);
+        auto       pixels      = output.deref_mut();
+        usize      next {};
 
-    for (const auto& pass : passes(header.interlace)) {
-        const auto columns = pass_extent(width, pass.x, pass.dx);
-        if (! columns) continue;
-        const auto  length     = static_cast<size_t>(row_bytes_for(columns, layout.bits_per_pixel));
-        const byte* previous   = nullptr;
-        size_t      row_number = 0;
-        for (size_t y = pass.y; y < height; y += pass.dy, ++row_number) {
-            const auto filter = static_cast<Filter>(*next++);
-            auto*      dest   = pixels + y * stride;
-            auto* current = pass.dx == 1 ? dest : rows[row_number % 2].as_mut_slice().as_raw_ptr();
-            auto  unfiltered = unfilter_row(filter, next, current, previous, length, pixel_bytes);
-            if (unfiltered.is_err()) return Err(unfiltered.unwrap_err());
-            if (current != dest)
-                transfer_columns(current, dest, columns, layout.bits_per_pixel, pass, false);
-            next += length;
-            previous = current;
+        for (const auto& pass : passes(header.interlace)) {
+            const auto columns = pass_extent(width, pass.x, pass.dx);
+            if (! columns) continue;
+            const auto length = usize(row_bytes_for(columns, layout.bits_per_pixel));
+            slice<u8>  previous;
+            usize      slot {};
+            for (size_t y = pass.y; y < height; y += pass.dy) {
+                const auto filter = static_cast<Filter>(filtered[next].to_primitive());
+                auto       dest   = pixels.subslice(usize(y) * stride, stride);
+                auto       current =
+                    pass.dx == 1 ? dest : rows[slot].deref_mut().subslice(usize(), length);
+                auto unfiltered = unfilter_row(filter,
+                                               filtered.subslice(next + usize(1), length),
+                                               current,
+                                               previous,
+                                               pixel_bytes);
+                if (unfiltered.is_err()) return Err(unfiltered.unwrap_err());
+                if (pass.dx != 1)
+                    transfer_columns(
+                        current.as_ref(), dest, columns, layout.bits_per_pixel, pass, false);
+                next += length + usize(1);
+                previous = current.as_ref();
+                slot     = usize(1) - slot;
+            }
         }
     }
     return Ok(rstd::move(output));

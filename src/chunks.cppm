@@ -8,8 +8,10 @@ namespace lipng
 using rstd::uint32_t;
 
 constexpr auto tag(const char (&name)[5]) noexcept -> uint32_t {
-    return (uint32_t(name[0]) << 24) | (uint32_t(name[1]) << 16) | (uint32_t(name[2]) << 8) |
-           uint32_t(name[3]);
+    [[unsafe]] {
+        return (uint32_t(name[0]) << 24) | (uint32_t(name[1]) << 16) | (uint32_t(name[2]) << 8) |
+               uint32_t(name[3]);
+    }
 }
 
 auto read_u32(slice<u8> bytes, usize start) noexcept -> uint32_t {

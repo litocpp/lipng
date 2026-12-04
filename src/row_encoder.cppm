@@ -11,8 +11,8 @@ struct RowEncoderState;
 export namespace lipng
 {
 class RowEncoder {
-    RowEncoderState* state_;
-    explicit RowEncoder(RowEncoderState* state) noexcept: state_(state) {}
+    Option<Box<RowEncoderState>> state_;
+    explicit RowEncoder(Box<RowEncoderState> state) noexcept;
 
 public:
     RowEncoder(RowEncoder&&) noexcept;

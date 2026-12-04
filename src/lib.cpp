@@ -100,12 +100,8 @@ auto optimize(slice<u8> input, OptimizeOptions options) -> PngResult<Vec<u8>> {
     auto filtered = evaluate(image);
     if (filtered.is_err()) return Err(filtered.unwrap_err());
     if (options.reduce) {
-        auto reduced =
-            try_reductions(image,
-                           options.limits.max_image_bytes,
-                           { &evaluate, [](void* context, Image& candidate) {
-                                return (*static_cast<decltype(evaluate)*>(context))(candidate);
-                            } });
+        auto reduced = try_reductions(
+            image, options.limits.max_image_bytes, dyn<ReductionFunction>::from_ref(evaluate));
         if (reduced.is_err()) return Err(reduced.unwrap_err());
     }
     if (! best.is_empty()) return Ok(rstd::move(best));

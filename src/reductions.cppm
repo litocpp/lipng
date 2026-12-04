@@ -5,12 +5,8 @@ using namespace rstd::prelude;
 
 namespace lipng
 {
-struct EvaluateReduction {
-    void* context;
-    auto (*apply)(void*, Image&) -> PngResult<empty>;
-
-    auto operator()(Image& image) const -> PngResult<empty> { return apply(context, image); }
-};
+using ReductionFunction = rstd::FnMut<PngResult<empty>(Image&)>;
+using EvaluateReduction = mut_ref<dyn<ReductionFunction>>;
 
 auto try_reductions(const Image& image, usize maximum, EvaluateReduction evaluate)
     -> PngResult<empty>;

@@ -10,7 +10,6 @@ namespace lipng
 {
 namespace
 {
-using rstd::byte;
 using rstd::size_t;
 
 struct Rows {
@@ -19,7 +18,9 @@ struct Rows {
     size_t    height;
     size_t    stride;
 
-    auto row(size_t y) const noexcept -> const byte* { return pixels.as_raw_ptr() + y * stride; }
+    auto row(size_t y) const noexcept -> slice<u8> {
+        return pixels.subslice(usize(y * stride), usize(stride));
+    }
 };
 
 auto rows_of(const Image& image) -> Rows {
@@ -78,7 +79,7 @@ struct DirectPixels {
         }
     }
 
-    auto read(const byte* row, size_t x) const noexcept -> Pixel {
+    auto read(slice<u8> row, size_t x) const noexcept -> Pixel {
         auto  colors = gray ? 1u : 3u;
         auto  start  = x * (colors + unsigned(alpha));
         auto  red    = read_sample(row, start, depth) * scale;
@@ -186,11 +187,11 @@ auto make_direct(const Image&          source,
     output.transparent_color = rstd::move(transparency);
     auto copied              = copy_suggested_palette(source, output);
     if (copied.is_err()) return Err(copied.unwrap_err());
-    auto data   = output.pixels.as_mut_slice().as_raw_ptr();
+    auto data   = output.pixels.deref_mut();
     auto stride = output.pixels.len().to_primitive() / pixels.rows.height;
     auto colors = gray ? 1u : 3u;
     pixels.visit([&](Pixel pixel, size_t x, size_t y) {
-        auto row = data + y * stride;
+        auto row = data.subslice(usize(y * stride), usize(stride));
         auto i   = x * (colors + unsigned(alpha));
         write_sample(row, i, depth, pixel.red / scale);
         if (! gray) {
@@ -206,28 +207,28 @@ auto make_direct(const Image&          source,
 constexpr unsigned palette_capacity = 256;
 
 struct Palette {
-    uint32_t colors[palette_capacity] {};
-    unsigned count = 0;
+    array<uint32_t, palette_capacity> colors {};
+    unsigned                          count = 0;
 };
 
 struct PaletteLookup {
-    Palette  palette;
-    unsigned slots[2 * palette_capacity] {};
+    Palette                               palette;
+    array<unsigned, 2 * palette_capacity> slots {};
 
     auto insert(uint32_t color) -> unsigned {
         constexpr auto mask = 2 * palette_capacity - 1;
         auto           hash = color ^ (color >> 16);
         hash *= 0x7feb352d;
         auto slot = (hash ^ (hash >> 15)) & mask;
-        while (slots[slot] != 0) {
-            auto index = slots[slot] - 1;
-            if (palette.colors[index] == color) return index;
+        while (slots[usize(slot)] != 0) {
+            auto index = slots[usize(slot)] - 1;
+            if (palette.colors[usize(index)] == color) return index;
             slot = (slot + 1) & mask;
         }
         if (palette.count == palette_capacity) return palette_capacity;
-        auto index            = palette.count++;
-        palette.colors[index] = color;
-        slots[slot]           = index + 1;
+        auto index                   = palette.count++;
+        palette.colors[usize(index)] = color;
+        slots[usize(slot)]           = index + 1;
         return index;
     }
 };
@@ -246,10 +247,10 @@ auto palette_of(const Image& image) noexcept -> Palette {
     for (unsigned i = 0; i < palette.count; ++i) {
         const auto& color = image.palette[usize(i)];
         auto alpha = usize(i) < image.palette_alpha.len() ? image.palette_alpha[usize(i)] : u8(255);
-        palette.colors[i] = rgba(color.red.to_primitive(),
-                                 color.green.to_primitive(),
-                                 color.blue.to_primitive(),
-                                 alpha.to_primitive());
+        palette.colors[usize(i)] = rgba(color.red.to_primitive(),
+                                        color.green.to_primitive(),
+                                        color.blue.to_primitive(),
+                                        alpha.to_primitive());
     }
     return palette;
 }
@@ -269,21 +270,21 @@ auto palette_sort_key(uint32_t color) noexcept -> int {
 }
 
 struct PaletteMapping {
-    Palette  palette;
-    unsigned indices[palette_capacity] {};
+    Palette                           palette;
+    array<unsigned, palette_capacity> indices {};
 };
 
 auto identity_mapping(const Palette& palette) -> PaletteMapping {
     PaletteMapping mapping { palette };
-    for (unsigned i = 0; i < palette.count; ++i) mapping.indices[i] = i;
+    for (unsigned i = 0; i < palette.count; ++i) mapping.indices[usize(i)] = i;
     return mapping;
 }
 
 struct PaletteOrder {
-    unsigned                    colors[palette_capacity] {};
-    array<u8, palette_capacity> indices {};
-    unsigned                    alpha_count = 0;
-    bool                        changed     = false;
+    array<unsigned, palette_capacity> colors {};
+    array<u8, palette_capacity>       indices {};
+    unsigned                          alpha_count = 0;
+    bool                              changed     = false;
 };
 
 auto palette_order(const PaletteMapping& mapping, unsigned input_count, bool sort) -> PaletteOrder {
@@ -292,22 +293,24 @@ auto palette_order(const PaletteMapping& mapping, unsigned input_count, bool sor
     for (unsigned i = 0; i < palette.count; ++i) {
         auto j = i;
         if (sort) {
-            auto key = palette_sort_key(palette.colors[i]);
-            while (j != 0 && palette_sort_key(palette.colors[result.colors[j - 1]]) > key) {
-                result.colors[j] = result.colors[j - 1];
+            auto key = palette_sort_key(palette.colors[usize(i)]);
+            while (j != 0 &&
+                   palette_sort_key(palette.colors[usize(result.colors[usize(j - 1)])]) > key) {
+                result.colors[usize(j)] = result.colors[usize(j - 1)];
                 --j;
             }
         }
-        result.colors[j] = i;
+        result.colors[usize(j)] = i;
         result.changed |= i != j;
     }
-    unsigned inverted[palette_capacity];
+    array<unsigned, palette_capacity> inverted;
     for (unsigned i = 0; i < palette.count; ++i) {
-        inverted[result.colors[i]] = i;
-        if ((palette.colors[result.colors[i]] & 255u) != 255u) result.alpha_count = i + 1;
+        inverted[usize(result.colors[usize(i)])] = i;
+        if ((palette.colors[usize(result.colors[usize(i)])] & 255u) != 255u)
+            result.alpha_count = i + 1;
     }
     for (unsigned i = 0; i < input_count; ++i)
-        result.indices[usize(i)] = u8(inverted[mapping.indices[i]]);
+        result.indices[usize(i)] = u8(inverted[usize(mapping.indices[usize(i)])]);
     return result;
 }
 
@@ -327,15 +330,15 @@ auto make_indexed(Header              header,
         output.palette_alpha.try_reserve_exact(usize(order.alpha_count)).is_err())
         return Err(Error::Allocation());
     for (unsigned i = 0; i < palette.count; ++i) {
-        auto color = palette.colors[order.colors[i]];
+        auto color = palette.colors[usize(order.colors[usize(i)])];
         output.palette.push({ u8(color >> 24), u8((color >> 16) & 255u), u8((color >> 8) & 255u) });
         if (i < order.alpha_count) output.palette_alpha.push(u8(color & 255u));
     }
-    auto data   = output.pixels.as_mut_slice().as_raw_ptr();
+    auto data   = output.pixels.deref_mut();
     auto stride = output.pixels.len().to_primitive() / rows.height;
     for (size_t y = 0; y < rows.height; ++y) {
         auto input  = rows.row(y);
-        auto target = data + y * stride;
+        auto target = data.subslice(usize(y * stride), usize(stride));
         for (size_t x = 0; x < rows.width; ++x) {
             auto old = usize(packed_sample(input, x, old_depth));
             set_packed_sample(target, x, depth, order.indices[old].to_primitive());
@@ -351,7 +354,7 @@ auto try_palette(const Image&             source,
                  const PaletteMapping&    mapping,
                  const ReductionMetadata& metadata,
                  usize                    maximum,
-                 const auto&              evaluate) -> PngResult<empty> {
+                 EvaluateReduction        evaluate) -> PngResult<empty> {
     const auto& palette = mapping.palette;
     auto        indexed = source.header.color_type == ColorType::Indexed;
     for (bool sort : { false, true }) {
@@ -365,13 +368,11 @@ auto try_palette(const Image&             source,
         if (made.is_err()) return Err(made.unwrap_err());
         auto      candidate = made.unwrap();
         slice<u8> palette_map;
-        if (indexed)
-            palette_map = slice<u8>::from_raw_parts(order.indices.as_slice().as_raw_ptr(),
-                                                    usize(input_count));
+        if (indexed) palette_map = order.indices.as_slice().subslice(usize(), usize(input_count));
         auto copied = copy_reduction_chunks(source, candidate, metadata, palette_map);
         if (copied.is_err()) return Err(copied.unwrap_err());
         if (! copied.unwrap()) continue;
-        auto result = evaluate(candidate);
+        auto result = (*evaluate)(candidate);
         if (result.is_err()) return Err(result.unwrap_err());
     }
     return Ok(empty {});
@@ -381,16 +382,17 @@ auto compact_palette(Rows                     rows,
                      unsigned                 depth,
                      const Palette&           palette,
                      const ReductionMetadata& metadata) -> PaletteMapping {
-    bool used[palette_capacity] {};
+    array<bool, palette_capacity> used {};
     for (size_t y = 0; y < rows.height; ++y) {
         auto row = rows.row(y);
-        for (size_t x = 0; x < rows.width; ++x) used[packed_sample(row, x, depth)] = true;
+        for (size_t x = 0; x < rows.width; ++x) used[usize(packed_sample(row, x, depth))] = true;
     }
-    if (metadata.background_index.is_some()) used[metadata.background_index->to_primitive()] = true;
+    if (metadata.background_index.is_some())
+        used[usize(metadata.background_index->to_primitive())] = true;
     PaletteLookup  lookup;
     PaletteMapping result;
     for (unsigned i = 0; i < palette.count; ++i) {
-        if (used[i]) result.indices[i] = lookup.insert(palette.colors[i]);
+        if (used[usize(i)]) result.indices[usize(i)] = lookup.insert(palette.colors[usize(i)]);
     }
     result.palette = lookup.palette;
     return result;
@@ -399,7 +401,7 @@ auto compact_palette(Rows                     rows,
 auto reduce_palette(const Image&             image,
                     const ReductionMetadata& metadata,
                     usize                    maximum,
-                    const auto&              evaluate) -> PngResult<empty> {
+                    EvaluateReduction        evaluate) -> PngResult<empty> {
     auto palette  = palette_of(image);
     auto rows     = rows_of(image);
     auto depth    = image.header.bit_depth.to_primitive();
@@ -416,7 +418,7 @@ auto truecolor_to_palette(const Image&             source,
                           const DirectPixels&      pixels,
                           const ReductionMetadata& metadata,
                           usize                    maximum,
-                          const auto&              evaluate) -> PngResult<empty> {
+                          EvaluateReduction        evaluate) -> PngResult<empty> {
     if (pixels.gray || ! source.palette.is_empty()) return Ok(empty {});
     Vec<u8> indices;
     if (indices.try_reserve_exact(usize(pixels.rows.width * pixels.rows.height)).is_err())
@@ -436,7 +438,7 @@ auto truecolor_to_palette(const Image&             source,
         auto color = rgba(background) >> 8;
         bool found = false;
         for (unsigned i = 0; i < lookup.palette.count; ++i)
-            found |= (lookup.palette.colors[i] >> 8) == color;
+            found |= (lookup.palette.colors[usize(i)] >> 8) == color;
         if (! found && lookup.insert((color << 8) | 255u) == palette_capacity) return Ok(empty {});
     }
     auto rows    = pixels.rows;
@@ -482,7 +484,7 @@ auto try_reductions(const Image& image, usize maximum, EvaluateReduction evaluat
             auto  copied = copy_reduction_chunks(image, output, metadata);
             if (copied.is_err()) return Err(copied.unwrap_err());
             if (! copied.unwrap()) continue;
-            auto result = evaluate(output);
+            auto result = (*evaluate)(output);
             if (result.is_err()) return Err(result.unwrap_err());
         }
     }

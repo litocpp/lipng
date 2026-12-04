@@ -14,12 +14,11 @@ namespace lipng
 namespace
 {
 auto prefix(slice<u8> bytes, usize length) noexcept -> slice<u8> {
-    return slice<u8>::from_raw_parts(bytes.as_raw_ptr(), length);
+    return bytes.subslice(usize(), length);
 }
 
 auto remaining(mut_ref<u8[]> bytes, usize size) noexcept -> mut_ref<u8[]> {
-    return mut_ref<u8[]>::from_raw_parts(bytes.as_raw_ptr() + size.to_primitive(),
-                                         bytes.len() - size);
+    return bytes.subslice(size, bytes.len() - size);
 }
 } // namespace
 
@@ -110,7 +109,7 @@ struct StreamDecoderState {
             return Err(Error::LimitExceeded().at(chunk_offset));
         chunk_left = chunk.size;
         crc        = licrypto::Crc32Ieee::make();
-        crc.update(slice<u8>::from_raw_parts(bytes.as_slice().as_raw_ptr() + 4, usize(4)));
+        crc.update(bytes.as_slice().subslice(usize(4), usize(4)));
         ++chunk_count;
         return Ok(empty {});
     }
@@ -119,7 +118,7 @@ struct StreamDecoderState {
         auto read = read_exact(output);
         if (read.is_err()) return read;
         auto size = output.len();
-        crc.update(slice<u8>::from_raw_parts(output.as_raw_ptr(), size));
+        crc.update(output.as_ref());
         chunk_left -= size;
         return Ok(empty {});
     }
@@ -136,8 +135,7 @@ struct StreamDecoderState {
     auto drain_chunk() -> PngResult<empty> {
         while (chunk_left != usize()) {
             auto size = rstd::min(chunk_left, compressed.as_slice().len());
-            auto read = payload(
-                mut_ref<u8[]>::from_raw_parts(compressed.as_mut_slice().as_raw_ptr(), size));
+            auto read = payload(compressed.as_mut_slice().subslice(usize(), size));
             if (read.is_err()) return read;
         }
         return check_crc();
@@ -155,8 +153,7 @@ struct StreamDecoderState {
                             : chunk.kind == tag("tRNS") ? usize(256)
                                                         : usize(8);
             if (chunk.size > capacity) return Err(Error::InvalidData().at(chunk_offset));
-            auto read = payload(
-                mut_ref<u8[]>::from_raw_parts(compressed.as_mut_slice().as_raw_ptr(), chunk.size));
+            auto read = payload(compressed.as_mut_slice().subslice(usize(), chunk.size));
             if (read.is_err()) return read;
             auto checked = check_crc();
             if (checked.is_err()) return checked;
@@ -176,7 +173,7 @@ struct StreamDecoderState {
         Chunk metadata { chunk_name(chunk.kind), {}, location.unwrap() };
         auto  reserved = allocate(metadata.data, chunk.size);
         if (reserved.is_err()) return reserved;
-        auto read = payload(metadata.data.as_mut_slice().as_mut_ref());
+        auto read = payload(metadata.data.deref_mut());
         if (read.is_err()) return read;
         auto checked = check_crc();
         if (checked.is_err()) return checked;
@@ -229,8 +226,7 @@ struct StreamDecoderState {
         while (chunk.kind == tag("IDAT")) {
             if (chunk_left != usize()) {
                 auto size = rstd::min(chunk_left, compressed.as_slice().len());
-                auto read = payload(
-                    mut_ref<u8[]>::from_raw_parts(compressed.as_mut_slice().as_raw_ptr(), size));
+                auto read = payload(compressed.as_mut_slice().subslice(usize(), size));
                 if (read.is_err()) return Err(read.unwrap_err());
                 input_end = size;
                 return Ok(true);
@@ -251,9 +247,7 @@ struct StreamDecoderState {
         while (! zlib_done) {
             auto available = next_input();
             if (available.is_err()) return Err(available.unwrap_err());
-            auto bytes = slice<u8>::from_raw_parts(compressed.as_slice().as_raw_ptr() +
-                                                       input_begin.to_primitive(),
-                                                   input_end - input_begin);
+            auto bytes = compressed.as_slice().subslice(input_begin, input_end - input_begin);
             auto step  = zlib->process(bytes,
                                        output,
                                        available.unwrap() ? licompto::InputEnd::More
@@ -322,23 +316,22 @@ struct StreamDecoderState {
             allocated = allocate(previous, layout.row_bytes);
             if (allocated.is_err()) return allocated;
         }
-        auto read = inflate_exact(row.as_mut_slice().as_mut_ref());
+        auto read = inflate_exact(row.deref_mut());
         if (read.is_err()) return read;
-        auto  byte_filter = row.as_slice()[usize()].to_primitive();
-        auto* pixels      = row.as_mut_slice().as_raw_ptr() + 1;
-        auto  unfiltered =
-            unfilter_row(static_cast<Filter>(byte_filter),
-                         pixels,
-                         pixels,
-                         rows_read == usize() ? nullptr : previous.as_slice().as_raw_ptr(),
-                         layout.row_bytes.to_primitive(),
-                         (layout.bits_per_pixel + 7) / 8);
+        const auto byte_filter = row[usize()].get().to_primitive();
+        auto       pixels      = row.deref_mut().subslice(usize(1), layout.row_bytes);
+        const auto last        = rows_read == usize() ? slice<u8> {} : previous.as_slice();
+        auto       unfiltered  = unfilter_row(static_cast<Filter>(byte_filter),
+                                              pixels.as_ref(),
+                                              pixels,
+                                              last,
+                                              usize((layout.bits_per_pixel + 7) / 8));
         if (unfiltered.is_err()) return Err(rstd::move(unfiltered.unwrap_err()).at(chunk_offset));
-        auto samples = slice<u8>::from_raw_parts(pixels, layout.row_bytes);
-        auto valid   = validate_row_indices(image, samples);
+        const auto samples = pixels.as_ref();
+        auto       valid   = validate_row_indices(image, samples);
         if (valid.is_err()) return Err(rstd::move(valid.unwrap_err()).at(chunk_offset));
         if (! output.is_empty()) expand_row(image, samples, output);
-        rstd::mem::memcpy(previous.as_mut_slice().as_raw_ptr(), pixels, layout.row_bytes);
+        rstd::slice_::copy_from_slice(previous.deref_mut(), samples);
         ++rows_read;
         return Ok(empty {});
     }
@@ -355,7 +348,7 @@ struct StreamDecoderState {
                 if (charged.is_err()) return charged;
             }
         }
-        auto read = inflate_exact(filtered.as_mut_slice().as_mut_ref());
+        auto read = inflate_exact(filtered.deref_mut());
         if (read.is_err()) return read;
         auto finished = finish_container(retain);
         if (finished.is_err()) return finished;
@@ -366,33 +359,19 @@ struct StreamDecoderState {
     }
 };
 
-namespace
-{
-void destroy_stream(StreamDecoderState* state) noexcept {
-    if (state) {
-        [[unsafe]] {
-            Box<StreamDecoderState>::from_raw(
-                rstd::mut_ptr<StreamDecoderState>::from_raw_parts(state));
-        }
-    }
+StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+    : state_(Some(rstd::move(state))) {
 }
-} // namespace
 
-StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept
-    : state_(rstd::exchange(other.state_, nullptr)) {
+StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept: state_(other.state_.take()) {
 }
 
 auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& {
-    if (this != &other) {
-        destroy_stream(state_);
-        state_ = rstd::exchange(other.state_, nullptr);
-    }
+    if (this != &other) state_ = other.state_.take();
     return *this;
 }
 
-StreamDecoder::~StreamDecoder() {
-    destroy_stream(state_);
-}
+StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
                          DecodeLimits             limits,
@@ -402,62 +381,65 @@ auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
     auto state  = made.unwrap();
     auto opened = state->open();
     if (opened.is_err()) return Err(opened.unwrap_err());
-    return Ok(StreamDecoder(rstd::move(state).into_raw().as_raw_ptr()));
+    return Ok(StreamDecoder(rstd::move(state)));
 }
 
 auto StreamDecoder::info() const& noexcept -> const Header& {
-    if (! state_) rstd::panic { "moved-from PNG stream decoder" };
-    return state_->image.header;
+    if (state_.is_none()) rstd::panic { "moved-from PNG stream decoder" };
+    return (*state_)->image.header;
 }
 
 auto StreamDecoder::pixel_format() const noexcept -> licolor::PixelFormat {
-    if (! state_) rstd::panic { "moved-from PNG stream decoder" };
-    return expanded_format(state_->image);
+    if (state_.is_none()) rstd::panic { "moved-from PNG stream decoder" };
+    return expanded_format((*state_)->image);
 }
 
 auto StreamDecoder::read_row(mut_ref<u8[]> output) -> PngResult<empty> {
-    if (! state_ || state_->failed || state_->complete) return Err(Error::InvalidState());
-    if (state_->image.header.interlace != Interlace::None)
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete)
+        return Err(Error::InvalidState());
+    if ((*state_)->image.header.interlace != Interlace::None)
         return Err(Error::UnsupportedInterlace());
-    if (state_->rows_read == usize(info().height.to_primitive())) return Err(Error::InvalidState());
+    if ((*state_)->rows_read == usize(info().height.to_primitive()))
+        return Err(Error::InvalidState());
     auto length =
         usize(info().width.to_primitive()).checked_mul(licolor::pixel_bytes(pixel_format()));
     if (length.is_none()) return Err(Error::LimitExceeded());
     if (output.len() != length.unwrap()) return Err(Error::InvalidData());
-    auto read = state_->read_row(output);
-    if (read.is_err()) state_->failed = true;
+    auto read = (*state_)->read_row(output);
+    if (read.is_err()) (*state_)->failed = true;
     return read;
 }
 
 auto StreamDecoder::finish() -> PngResult<empty> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    if (state_->complete) return Ok(empty {});
-    if (state_->image.header.interlace != Interlace::None) {
-        auto finished        = state_->decode_all(false);
-        state_->image.pixels = {};
-        if (finished.is_err()) state_->failed = true;
+    if (state_.is_none() || (*state_)->failed) return Err(Error::InvalidState());
+    if ((*state_)->complete) return Ok(empty {});
+    if ((*state_)->image.header.interlace != Interlace::None) {
+        auto finished           = (*state_)->decode_all(false);
+        (*state_)->image.pixels = {};
+        if (finished.is_err()) (*state_)->failed = true;
         return finished;
     }
-    while (state_->rows_read < usize(info().height.to_primitive())) {
-        auto read = state_->read_row({});
+    while ((*state_)->rows_read < usize(info().height.to_primitive())) {
+        auto read = (*state_)->read_row({});
         if (read.is_err()) {
-            state_->failed = true;
+            (*state_)->failed = true;
             return read;
         }
     }
-    auto finished = state_->finish_container(false);
-    if (finished.is_err()) state_->failed = true;
+    auto finished = (*state_)->finish_container(false);
+    if (finished.is_err()) (*state_)->failed = true;
     return finished;
 }
 
 auto StreamDecoder::decode() && -> PngResult<Image> {
-    if (! state_ || state_->failed || state_->complete || state_->rows_read != usize())
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete ||
+        (*state_)->rows_read != usize())
         return Err(Error::InvalidState());
-    auto finished = state_->decode_all(true);
+    auto finished = (*state_)->decode_all(true);
     if (finished.is_err()) {
-        state_->failed = true;
+        (*state_)->failed = true;
         return Err(finished.unwrap_err());
     }
-    return Ok(rstd::move(state_->image));
+    return Ok(rstd::move((*state_)->image));
 }
 } // namespace lipng

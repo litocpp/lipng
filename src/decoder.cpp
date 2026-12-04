@@ -13,8 +13,7 @@ namespace lipng
 {
 auto matches_signature(slice<u8> input) noexcept -> bool {
     return input.len() >= png_signature.as_slice().len() &&
-           slice<u8>::from_raw_parts(input.as_raw_ptr(), png_signature.as_slice().len()) ==
-               png_signature.as_slice();
+           input.subslice(usize(), png_signature.as_slice().len()) == png_signature.as_slice();
 }
 
 auto chunk_name(uint32_t kind) noexcept -> array<u8, 4> {
@@ -25,7 +24,7 @@ namespace
 {
 
 auto subspan(slice<u8> bytes, usize start, usize length) noexcept -> slice<u8> {
-    return slice<u8>::from_raw_parts(bytes.as_raw_ptr() + start.to_primitive(), length);
+    return bytes.subslice(start, length);
 }
 
 auto valid_name(uint32_t kind) noexcept -> bool {
@@ -95,14 +94,19 @@ constexpr AncillaryRule ancillary_rules[] {
     { tag("zTXt"), Before::Anywhere, true },
 };
 
-constexpr auto find_rule(uint32_t kind) noexcept -> const AncillaryRule* {
-    for (const auto& rule : ancillary_rules)
-        if (rule.kind == kind) return &rule;
-    return nullptr;
-}
+struct MatchedRule {
+    uint32_t bit;
+    Before   before;
+    bool     repeatable;
+};
 
-constexpr auto rule_bit(const AncillaryRule& rule) noexcept -> uint32_t {
-    return uint32_t(1) << (&rule - ancillary_rules);
+auto find_rule(uint32_t kind) noexcept -> Option<MatchedRule> {
+    uint32_t bit = 1;
+    for (const auto& rule : ancillary_rules) {
+        if (rule.kind == kind) return Some(MatchedRule { bit, rule.before, rule.repeatable });
+        bit <<= 1;
+    }
+    return None();
 }
 
 auto check_ancillary(uint32_t      kind,
@@ -111,15 +115,14 @@ auto check_ancillary(uint32_t      kind,
                      bool          has_palette,
                      uint32_t&     seen) -> PngResult<empty> {
     auto rule = find_rule(kind);
-    if (! rule) return Ok(empty {});
-    auto bit = rule_bit(*rule);
-    if (((seen & bit) != 0 && ! rule->repeatable) ||
+    if (rule.is_none()) return Ok(empty {});
+    if (((seen & rule->bit) != 0 && ! rule->repeatable) ||
         (rule->before != Before::Anywhere && location == ChunkLocation::AfterData) ||
         (rule->before == Before::Palette && palette_precedes) ||
         (kind == tag("hIST") && ! palette_precedes) ||
         (kind == tag("bKGD") && has_palette && ! palette_precedes))
         return Err(Error::InvalidData());
-    seen |= bit;
+    seen |= rule->bit;
     return Ok(empty {});
 }
 
@@ -333,7 +336,7 @@ auto accept_chunk(Image& image, ChunkOrder& order, ChunkHeader chunk, slice<u8> 
         return Ok(None());
     case tag("PLTE"): {
         if (order.saw_data || has_palette || order.transparency ||
-            (order.ancillary & rule_bit(*find_rule(tag("bKGD")))))
+            (order.ancillary & find_rule(tag("bKGD"))->bit))
             return Err(Error::InvalidData());
         auto read = read_palette(image, payload);
         if (read.is_err()) return Err(read.unwrap_err());
@@ -379,14 +382,15 @@ auto validate_row_indices(const Image& image, slice<u8> row) -> PngResult<empty>
     auto size  = image.palette.len().to_primitive();
     if (size == (1u << depth)) return Ok(empty {});
     for (rstd::size_t x = 0; x < image.header.width.to_primitive(); ++x)
-        if (packed_sample(row.as_raw_ptr(), x, depth) >= size) return Err(Error::InvalidData());
+        if (packed_sample(row, x, depth) >= size) return Err(Error::InvalidData());
     return Ok(empty {});
 }
 
 auto can_rewrite(const Image& image) noexcept -> bool {
     for (const auto& chunk : image.ancillary) {
         auto kind = read_u32(chunk.type.as_slice(), usize());
-        if (uses_reserved_bit(kind) || (! find_rule(kind) && ! is_safe_to_copy(kind))) return false;
+        if (uses_reserved_bit(kind) || (find_rule(kind).is_none() && ! is_safe_to_copy(kind)))
+            return false;
     }
     return true;
 }
@@ -458,8 +462,7 @@ auto Decoder::decode() && -> PngResult<Image> {
                 return Err(Error::InvalidData().at(part.offset));
             continue;
         }
-        auto out = mut_ref<u8[]>::from_raw_parts(
-            filtered.as_mut_slice().as_raw_ptr() + written.to_primitive(), size - written);
+        auto out  = filtered.deref_mut().subslice(written, size - written);
         auto step = decoder.process(
             part.payload, out, last ? licompto::InputEnd::End : licompto::InputEnd::More);
         if (step.is_err()) return Err(Error::Codec(step.unwrap_err()).at(part.offset));
@@ -572,53 +575,50 @@ auto expanded_format(const Image& image) noexcept -> licolor::PixelFormat {
 }
 
 void expand_row(const Image& image, slice<u8> row, mut_ref<u8[]> output) {
-    auto  width  = image.header.width.to_primitive();
-    auto  depth  = unsigned(image.header.bit_depth.to_primitive());
-    auto  color  = image.header.color_type;
-    auto* source = row.as_raw_ptr();
-    auto* target = output.as_raw_ptr();
+    const auto width = image.header.width.to_primitive();
+    const auto depth = unsigned(image.header.bit_depth.to_primitive());
+    const auto color = image.header.color_type;
     if (color == ColorType::Indexed) {
-        bool alpha = ! image.palette_alpha.is_empty();
+        const bool alpha = ! image.palette_alpha.is_empty();
+        usize      target {};
         for (rstd::size_t x = 0; x < width; ++x) {
-            auto        index  = usize(packed_sample(source, x, depth));
+            const auto  index  = usize(packed_sample(row, x, depth));
             const auto& sample = image.palette[index];
-            *target++          = static_cast<rstd::byte>(sample.red.to_primitive());
-            *target++          = static_cast<rstd::byte>(sample.green.to_primitive());
-            *target++          = static_cast<rstd::byte>(sample.blue.to_primitive());
-            if (alpha) {
-                auto value =
+            output[target++]   = sample.red;
+            output[target++]   = sample.green;
+            output[target++]   = sample.blue;
+            if (alpha)
+                output[target++] =
                     index < image.palette_alpha.len() ? image.palette_alpha[index] : u8(255);
-                *target++ = static_cast<rstd::byte>(value.to_primitive());
-            }
         }
         return;
     }
-    auto target_depth = depth == 16 ? 16u : 8u;
-    auto transparent  = image.transparent_color.is_some();
+    const auto target_depth = depth == 16 ? 16u : 8u;
+    const auto transparent  = image.transparent_color.is_some();
     if (depth == target_depth && ! transparent) {
-        rstd::mem::memcpy(target, source, row.len());
+        rstd::slice_::copy_from_slice(output, row);
         return;
     }
-    auto gray     = is_grayscale(color);
-    auto channels = gray ? 1u : 3u;
-    auto scale    = sample_max(target_depth) / sample_max(depth);
+    const auto gray     = is_grayscale(color);
+    const auto channels = gray ? 1u : 3u;
+    const auto scale    = sample_max(target_depth) / sample_max(depth);
     for (rstd::size_t x = 0; x < width; ++x) {
-        auto read  = x * channels;
-        auto write = x * (channels + unsigned(transparent));
-        auto r     = read_sample(source, read, depth);
-        write_sample(target, write, target_depth, r * scale);
+        const auto read  = x * channels;
+        const auto write = x * (channels + unsigned(transparent));
+        const auto r     = read_sample(row, read, depth);
+        write_sample(output, write, target_depth, r * scale);
         auto matches = transparent && image.transparent_color->red == u16(r);
         if (! gray) {
-            auto g = read_sample(source, read + 1, depth);
-            auto b = read_sample(source, read + 2, depth);
-            write_sample(target, write + 1, target_depth, g * scale);
-            write_sample(target, write + 2, target_depth, b * scale);
+            const auto g = read_sample(row, read + 1, depth);
+            const auto b = read_sample(row, read + 2, depth);
+            write_sample(output, write + 1, target_depth, g * scale);
+            write_sample(output, write + 2, target_depth, b * scale);
             matches = matches && image.transparent_color->green == u16(g) &&
                       image.transparent_color->blue == u16(b);
         }
         if (transparent)
             write_sample(
-                target, write + channels, target_depth, matches ? 0 : sample_max(target_depth));
+                output, write + channels, target_depth, matches ? 0 : sample_max(target_depth));
     }
 }
 
@@ -634,14 +634,14 @@ auto to_pixels(const Image& image, usize max_output_bytes) -> PngResult<licolor:
     auto pixels = licolor::PixelBuffer::make(
         image.header.width, image.header.height, expanded_format(image), max_output_bytes);
     if (pixels.is_err()) return Err(pixel_buffer_error(pixels.unwrap_err()));
-    auto  output = pixels.unwrap();
-    auto  input  = image.pixels.as_slice();
-    auto* dest   = output.bytes_mut().as_raw_ptr();
-    auto  stride = output.stride();
-    for (usize y {}; y < usize(image.header.height.to_primitive()); ++y) {
-        auto source = subspan(input, y * layout.row_bytes, layout.row_bytes);
-        auto row    = mut_ref<u8[]>::from_raw_parts(dest + (y * stride).to_primitive(), stride);
-        expand_row(image, source, row);
+    auto output = pixels.unwrap();
+    {
+        const auto input = image.pixels.as_slice();
+        auto       dest  = output.view_mut();
+        for (usize y {}; y < usize(image.header.height.to_primitive()); ++y) {
+            const auto source = input.subslice(y * layout.row_bytes, layout.row_bytes);
+            expand_row(image, source, dest.bytes.subslice(y * dest.stride, dest.stride));
+        }
     }
     return Ok(rstd::move(output));
 }

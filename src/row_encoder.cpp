@@ -77,7 +77,7 @@ struct RowEncoderState {
 
     auto emit() -> PngResult<empty> {
         if (pending == usize()) return Ok(empty {});
-        auto payload = slice<u8>::from_raw_parts(compressed.as_slice().as_raw_ptr(), pending);
+        auto payload = compressed.as_slice().subslice(usize(), pending);
         auto result  = chunk(tag("IDAT"), payload);
         if (result.is_ok()) pending = usize();
         return result;
@@ -85,9 +85,7 @@ struct RowEncoderState {
 
     auto push(slice<u8> input, licompto::EncodeAction action) -> PngResult<empty> {
         for (;;) {
-            auto output = mut_ref<u8[]>::from_raw_parts(compressed.as_mut_slice().as_raw_ptr() +
-                                                            pending.to_primitive(),
-                                                        compressed.len() - pending);
+            auto output = compressed.deref_mut().subslice(pending, compressed.len() - pending);
             auto result = codec.process(input, output, action);
             if (result.is_err()) {
                 failed     = true;
@@ -104,9 +102,7 @@ struct RowEncoderState {
             }
             if (progress.status == licompto::StreamStatus::StreamEnd) return Ok(empty {});
             if (progress.consumed != usize())
-                input =
-                    slice<u8>::from_raw_parts(input.as_raw_ptr() + progress.consumed.to_primitive(),
-                                              input.len() - progress.consumed);
+                input = input.subslice(progress.consumed, input.len() - progress.consumed);
             if (action == licompto::EncodeAction::Continue && input.is_empty() &&
                 progress.status != licompto::StreamStatus::NeedOutput)
                 return Ok(empty {});
@@ -118,28 +114,18 @@ struct RowEncoderState {
     }
 };
 
-namespace
-{
-void destroy(RowEncoderState* state) noexcept {
-    if (state) {
-        auto storage =
-            Box<RowEncoderState>::from_raw(rstd::mut_ptr<RowEncoderState>::from_raw_parts(state));
-    }
+RowEncoder::RowEncoder(Box<RowEncoderState> state) noexcept: state_(Some(rstd::move(state))) {
 }
-} // namespace
 
-RowEncoder::RowEncoder(RowEncoder&& other) noexcept: state_(rstd::exchange(other.state_, nullptr)) {
+RowEncoder::RowEncoder(RowEncoder&& other) noexcept: state_(other.state_.take()) {
 }
+
 auto RowEncoder::operator=(RowEncoder&& other) noexcept -> RowEncoder& {
-    if (this != &other) {
-        destroy(state_);
-        state_ = rstd::exchange(other.state_, nullptr);
-    }
+    if (this != &other) state_ = other.state_.take();
     return *this;
 }
-RowEncoder::~RowEncoder() {
-    destroy(state_);
-}
+
+RowEncoder::~RowEncoder() = default;
 
 auto RowEncoder::open(mut_ref<dyn<rstd::io::Write>> sink,
                       u32                           width,
@@ -187,53 +173,49 @@ auto RowEncoder::open(mut_ref<dyn<rstd::io::Write>> sink,
     const auto ihdr    = header_payload(header);
     auto       initial = state->chunk(tag("IHDR"), ihdr.as_slice());
     if (initial.is_err()) return Err(initial.unwrap_err());
-    return Ok(RowEncoder(rstd::move(state).into_raw().as_raw_ptr()));
+    return Ok(RowEncoder(rstd::move(state)));
 }
 
 auto RowEncoder::write_row(slice<u8> row) -> PngResult<empty> {
-    if (! state_ || state_->failed || state_->finished || state_->rows == state_->height)
+    if (state_.is_none() || (*state_)->failed || (*state_)->finished ||
+        (*state_)->rows == (*state_)->height)
         return Err(Error::InvalidState());
-    if (row.len() != state_->layout.row_bytes) return Err(Error::InvalidData());
-    auto        output      = state_->filtered.as_mut_slice();
-    const auto* last        = state_->rows == u32() || state_->previous.is_empty()
-                                  ? nullptr
-                                  : state_->previous.as_slice().as_raw_ptr();
-    auto        filter      = state_->options.filter;
-    const auto  length      = row.len().to_primitive();
-    const auto  pixel_bytes = (state_->layout.bits_per_pixel + 7) / 8;
-    if (filter == Filter::Adaptive)
-        filter = filter_adaptive(row.as_raw_ptr(),
-                                 last,
-                                 output.as_raw_ptr() + 1,
-                                 state_->trial.as_mut_slice().as_raw_ptr(),
-                                 length,
-                                 pixel_bytes);
-    else
-        filter_row(filter, row.as_raw_ptr(), last, output.as_raw_ptr() + 1, length, pixel_bytes);
-    output[usize()] = u8(static_cast<unsigned>(filter));
-    auto written    = state_->push(state_->filtered.as_slice(), licompto::EncodeAction::Continue);
+    if (row.len() != (*state_)->layout.row_bytes) return Err(Error::InvalidData());
+    {
+        auto       output  = (*state_)->filtered.deref_mut();
+        auto       payload = output.subslice(usize(1), (*state_)->layout.row_bytes);
+        const auto last = (*state_)->rows == u32() ? slice<u8> {} : (*state_)->previous.as_slice();
+        auto       filter      = (*state_)->options.filter;
+        const auto pixel_bytes = usize(((*state_)->layout.bits_per_pixel + 7) / 8);
+        if (filter == Filter::Adaptive)
+            filter = filter_adaptive(row, last, payload, (*state_)->trial.deref_mut(), pixel_bytes);
+        else
+            filter_row(filter, row, last, payload, pixel_bytes);
+        output[usize()] = u8(static_cast<unsigned>(filter));
+    }
+    auto written =
+        (*state_)->push((*state_)->filtered.as_slice(), licompto::EncodeAction::Continue);
     if (written.is_err()) return written;
-    if (! state_->previous.is_empty())
-        rstd::mem::memcpy(
-            state_->previous.as_mut_slice().as_raw_ptr(), row.as_raw_ptr(), row.len());
-    ++state_->rows;
+    if (! (*state_)->previous.is_empty())
+        rstd::slice_::copy_from_slice((*state_)->previous.deref_mut(), row);
+    ++(*state_)->rows;
     return Ok(empty {});
 }
 
 auto RowEncoder::finish() -> PngResult<empty> {
-    if (! state_ || state_->failed || state_->rows != state_->height)
+    if (state_.is_none() || (*state_)->failed || (*state_)->rows != (*state_)->height)
         return Err(Error::InvalidState());
-    if (state_->finished) return Ok(empty {});
-    auto compressed = state_->push({}, licompto::EncodeAction::Finish);
+    if ((*state_)->finished) return Ok(empty {});
+    auto compressed = (*state_)->push({}, licompto::EncodeAction::Finish);
     if (compressed.is_err()) return compressed;
-    auto ended = state_->chunk(tag("IEND"), {});
+    auto ended = (*state_)->chunk(tag("IEND"), {});
     if (ended.is_err()) return ended;
-    auto flushed = state_->sink->flush();
+    auto flushed = (*state_)->sink->flush();
     if (flushed.is_err()) {
-        state_->failed = true;
-        return Err(Error::Io(flushed.unwrap_err()).at(state_->written));
+        (*state_)->failed = true;
+        return Err(Error::Io(flushed.unwrap_err()).at((*state_)->written));
     }
-    state_->finished = true;
+    (*state_)->finished = true;
     return Ok(empty {});
 }
 } // namespace lipng
