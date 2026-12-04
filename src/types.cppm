@@ -19,7 +19,9 @@ class Error {
               (InvalidState),
               (LimitExceeded),
               (Allocation),
-              (Codec, (licompto::Error cause;)))
+              (Codec, (licompto::Error cause;)),
+              (Io, (rstd::io::Error cause;)),
+              (UnsupportedInterlace))
 
 private:
     usize offset_ {};
@@ -168,6 +170,12 @@ struct Impl<fmt::Display, lipng::Error> : ImplBase<lipng::Error> {
                 return write("zlib codec failed"_str) &&
                        f.write_fmt(fmt::Arguments::make(": {}", cause));
             }
+            RSTD_CASE(Io, cause) {
+                return write("I/O failed"_str) && f.write_fmt(fmt::Arguments::make(": {}", cause));
+            }
+            RSTD_CASE(UnsupportedInterlace) {
+                return write("row access requires a non-interlaced PNG"_str);
+            }
         }
         return false;
     }
@@ -179,6 +187,9 @@ struct Impl<error::Error, lipng::Error> : DefaultInImpl<error::Error, lipng::Err
     auto source() const noexcept -> Option<error::ErrorRef> {
         RSTD_MATCH(this->self()) {
             RSTD_CASE(Codec, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+            RSTD_CASE(Io, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
         default: return None();

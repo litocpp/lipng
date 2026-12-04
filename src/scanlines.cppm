@@ -159,6 +159,8 @@ auto predict(Filter      filter,
     }
 }
 
+} // namespace
+
 void filter_row(Filter      filter,
                 const byte* current,
                 const byte* previous,
@@ -176,6 +178,8 @@ void filter_row(Filter      filter,
     }
 }
 
+namespace
+{
 auto score(const byte* residuals, size_t length) -> uint64_t {
     uint64_t total = 0;
     for (size_t i = 0; i < length; ++i) {
@@ -184,6 +188,7 @@ auto score(const byte* residuals, size_t length) -> uint64_t {
     }
     return total;
 }
+} // namespace
 
 auto filter_adaptive(const byte* current,
                      const byte* previous,
@@ -213,7 +218,25 @@ auto size_buffer(Vec<u8>& buffer, usize size) -> bool {
     return true;
 }
 
-} // namespace
+auto unfilter_row(Filter            filter,
+                  const rstd::byte* input,
+                  rstd::byte*       output,
+                  const rstd::byte* previous,
+                  rstd::size_t      length,
+                  unsigned          pixel_bytes) -> PngResult<empty> {
+    if (static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Paeth))
+        return Err(Error::InvalidData());
+    if (filter == Filter::None) {
+        if (input != output) rstd::mem::memcpy(output, input, usize(length));
+    } else {
+        for (rstd::size_t i = 0; i < length; ++i) {
+            auto value = static_cast<unsigned>(input[i]);
+            output[i]  = static_cast<rstd::byte>(
+                (value + predict(filter, output, previous, i, pixel_bytes)) & 255);
+        }
+    }
+    return Ok(empty {});
+}
 
 auto make_layout(const Header& header, usize maximum) -> PngResult<Layout> {
     const auto width  = header.width.to_primitive();
@@ -315,19 +338,10 @@ auto unpack_scanlines(const Header& header, const Layout& layout, slice<u8> filt
         size_t      row_number = 0;
         for (size_t y = pass.y; y < height; y += pass.dy, ++row_number) {
             const auto filter = static_cast<Filter>(*next++);
-            if (static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Paeth))
-                return Err(Error::InvalidData());
-            auto* dest    = pixels + y * stride;
+            auto*      dest   = pixels + y * stride;
             auto* current = pass.dx == 1 ? dest : rows[row_number % 2].as_mut_slice().as_raw_ptr();
-            if (filter == Filter::None) {
-                rstd::mem::memcpy(current, next, usize(length));
-            } else {
-                for (size_t i = 0; i < length; ++i) {
-                    const auto byte_value = static_cast<unsigned>(next[i]);
-                    current[i]            = static_cast<byte>(
-                        (byte_value + predict(filter, current, previous, i, pixel_bytes)) & 255);
-                }
-            }
+            auto  unfiltered = unfilter_row(filter, next, current, previous, length, pixel_bytes);
+            if (unfiltered.is_err()) return Err(unfiltered.unwrap_err());
             if (current != dest)
                 transfer_columns(current, dest, columns, layout.bits_per_pixel, pass, false);
             next += length;

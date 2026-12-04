@@ -27,6 +27,7 @@ public:
     auto        decode() && -> PngResult<Image>;
 };
 
+auto matches_signature(slice<u8> input) noexcept -> bool;
 auto decode(slice<u8> input, DecodeLimits limits = {}) -> PngResult<Image>;
 auto encode(const Image& image, EncodeOptions options = {}) -> PngResult<Vec<u8>>;
 auto optimize(slice<u8> input, OptimizeOptions options = {}) -> PngResult<Vec<u8>>;

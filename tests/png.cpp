@@ -774,3 +774,124 @@ TEST(Png, SharedPixelsPreserveSixteenBitChannels) {
     EXPECT_EQ(direct.view().stride, usize());
     EXPECT_TRUE(direct.view().bytes.is_empty());
 }
+
+namespace
+{
+struct ShortPngInput {
+    slice<u8> input;
+    usize*    read;
+};
+} // namespace
+
+namespace rstd
+{
+template<>
+struct Impl<io::Read, ShortPngInput> : DefaultInImpl<io::Read, ShortPngInput> {
+    auto read(mut_ref<u8[]> out) -> io::Result<usize> {
+        auto& input = this->self();
+        auto  size  = rstd::min(usize(3), rstd::min(out.len(), input.input.len() - *input.read));
+        for (usize i {}; i < size; ++i) out[i] = input.input[*input.read + i];
+        *input.read += size;
+        return Ok(size);
+    }
+};
+} // namespace rstd
+
+TEST(Png, StreamRowsReuseHeaderAndValidateSplitIdat) {
+    for (const auto& format : formats) {
+        auto                 image = test_pixels(format, 13, 7, Interlace::None);
+        lipng::EncodeOptions options;
+        options.filter           = Filter::Paeth;
+        options.idat_chunk_bytes = u32(3);
+        auto  encoded            = lipng::encode(image, options).unwrap();
+        auto  expected           = lipng::to_pixels(image).unwrap();
+        usize read {};
+        auto  source  = Box<dyn<rstd::io::Read>>::make(ShortPngInput { encoded.as_slice(), &read });
+        auto  decoder = lipng::StreamDecoder::open(rstd::move(source)).unwrap();
+        EXPECT_EQ(decoder.info().width, image.header.width);
+        EXPECT_TRUE(decoder.pixel_format() == expected.format());
+        EXPECT_LT(read, encoded.len());
+        Vec<u8> row;
+        row.resize(expected.stride(), u8());
+        for (usize y {}; y < usize(7); ++y) {
+            ASSERT_TRUE(decoder.read_row(row.as_mut_slice().as_mut_ref()).is_ok());
+            auto wanted = slice<u8>::from_raw_parts(expected.bytes().as_raw_ptr() +
+                                                        (y * expected.stride()).to_primitive(),
+                                                    expected.stride());
+            EXPECT_EQ(row.as_slice(), wanted);
+        }
+        auto finished = decoder.finish();
+        ASSERT_TRUE(finished.is_ok());
+        EXPECT_EQ(read, encoded.len());
+        EXPECT_TRUE(decoder.finish().is_ok());
+    }
+}
+
+TEST(Png, StreamFinishDrainsLargeIdatWithRowBudget) {
+    auto image = test_pixels({ ColorType::Grayscale, 8, 1 }, 31, 540, Interlace::None);
+    lipng::EncodeOptions options;
+    options.compression = licompto::Compression::None;
+    auto encoded        = lipng::encode(image, options).unwrap();
+    ASSERT_GT(encoded.len(), usize(8192));
+    usize read {};
+    auto  source  = Box<dyn<rstd::io::Read>>::make(ShortPngInput { encoded.as_slice(), &read });
+    auto  decoder = lipng::StreamDecoder::open(rstd::move(source), {}, usize(63)).unwrap();
+    EXPECT_EQ(read, usize(41));
+    array<u8, 31> row;
+    ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+    EXPECT_EQ(row.as_slice(),
+              slice<u8>::from_raw_parts(image.pixels.as_slice().as_raw_ptr(), usize(31)));
+    EXPECT_LT(read, encoded.len());
+    ASSERT_TRUE(decoder.finish().is_ok());
+    EXPECT_EQ(read, encoded.len());
+}
+
+TEST(Png, StreamFinishRejectsLateCrcAndTruncation) {
+    for (auto broken : { 0u, 1u, 2u }) {
+        auto encoded = one_pixel_png();
+        append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+        auto idat_end = encoded.len();
+        append_chunk(encoded, "IEND"_bytes, {});
+        if (broken != 0) {
+            auto last     = (broken == 1 ? encoded.len() : idat_end) - usize(1);
+            encoded[last] = encoded[last] ^ u8(1);
+        } else {
+            encoded.truncate(encoded.len() - usize(1));
+        }
+        usize read {};
+        auto  source  = Box<dyn<rstd::io::Read>>::make(ShortPngInput { encoded.as_slice(), &read });
+        auto  decoder = lipng::StreamDecoder::open(rstd::move(source)).unwrap();
+        array<u8, 1> row;
+        ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+        EXPECT_EQ(row.as_slice(), "\x7a"_bytes);
+        auto error = decoder.finish();
+        ASSERT_TRUE(error.is_err());
+        auto kind = error.unwrap_err();
+        EXPECT_TRUE(broken != 0 ? kind.is_ChecksumMismatch() : kind.is_UnexpectedEof());
+    }
+}
+
+TEST(Png, StreamAdam7ContinuesIntoNativeDecode) {
+    auto image = test_pixels({ ColorType::Rgba, 16, 4 }, 13, 11, Interlace::Adam7);
+    image.ancillary.push(
+        { chunk_type("tEXt"_bytes), bytes("A\0before"_bytes), ChunkLocation::BeforePalette });
+    image.ancillary.push(
+        { chunk_type("tEXt"_bytes), bytes("B\0after"_bytes), ChunkLocation::AfterData });
+    auto  encoded = lipng::encode(image).unwrap();
+    usize read {};
+    auto  source  = Box<dyn<rstd::io::Read>>::make(ShortPngInput { encoded.as_slice(), &read });
+    auto  decoder = lipng::StreamDecoder::open(rstd::move(source)).unwrap();
+    EXPECT_EQ(decoder.info().height, u32(11));
+    array<u8, 104> row;
+    auto           rejected = decoder.read_row(row.as_mut_slice());
+    ASSERT_TRUE(rejected.is_err());
+    EXPECT_TRUE(rejected.unwrap_err().is_UnsupportedInterlace());
+    auto decoded = rstd::move(decoder).decode();
+    ASSERT_TRUE(decoded.is_ok());
+    auto native = decoded.unwrap();
+    EXPECT_EQ(native.pixels.as_slice(), image.pixels.as_slice());
+    ASSERT_EQ(native.ancillary.len(), usize(2));
+    EXPECT_EQ(native.ancillary[usize(0)].data.as_slice(), "A\0before"_bytes);
+    EXPECT_EQ(native.ancillary[usize(1)].data.as_slice(), "B\0after"_bytes);
+    EXPECT_EQ(read, encoded.len());
+}
