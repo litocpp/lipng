@@ -14,7 +14,6 @@ class Decoder {
     Image          image_;
     Vec<DataChunk> data_;
     Layout         layout_ {};
-    bool           animated_ = false;
     bool           consumed_ = false;
 
     Decoder() = default;
@@ -23,7 +22,7 @@ public:
     // Validates the chunk envelope and borrows the image data until decoding completes.
     static auto open(slice<u8> input, DecodeLimits limits = {}) -> PngResult<Decoder>;
     auto        info() const noexcept -> const Header& { return image_.header; }
-    auto        is_animated() const noexcept -> bool { return animated_; }
+    auto        is_animated() const noexcept -> bool { return image_.header.animated; }
     auto        decode() && -> PngResult<Image>;
 };
 

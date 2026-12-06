@@ -829,6 +829,116 @@ TEST(Png, StreamRowsReuseHeaderAndValidateSplitIdat) {
     }
 }
 
+TEST(Png, StreamColorMetadataMatchesSliceDecode) {
+    auto encoded = one_pixel_png();
+    append_chunk(encoded, "sRGB"_bytes, "\x00"_bytes);
+    append_chunk(encoded, "gAMA"_bytes, "\x00\x00\xb1\x8f"_bytes);
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    auto slice_decoder = lipng::Decoder::open(encoded.as_slice()).unwrap();
+    auto input         = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+    auto stream        = lipng::StreamDecoder::open(rstd::move(input)).unwrap();
+    EXPECT_TRUE(slice_decoder.info().srgb);
+    EXPECT_TRUE(slice_decoder.info().has_gamma_or_chromaticities);
+    EXPECT_TRUE(stream.info().srgb);
+    EXPECT_TRUE(stream.info().has_gamma_or_chromaticities);
+    EXPECT_FALSE(stream.info().has_icc_profile);
+    auto decoded = rstd::move(stream).decode().unwrap();
+    EXPECT_TRUE(decoded.header.srgb);
+    EXPECT_EQ(decoded.ancillary[usize(0)].data.as_slice(), "\x00"_bytes);
+
+    encoded = one_pixel_png();
+    append_chunk(encoded, "iCCP"_bytes, "Profile\0\0data"_bytes);
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    auto profile = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+    auto tagged  = lipng::StreamDecoder::open(rstd::move(profile)).unwrap();
+    EXPECT_TRUE(tagged.info().has_icc_profile);
+    EXPECT_FALSE(tagged.info().srgb);
+
+    encoded = one_pixel_png();
+    append_chunk(encoded, "sRGB"_bytes, "\x04"_bytes);
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    EXPECT_TRUE(lipng::Decoder::open(encoded.as_slice()).unwrap_err().is_InvalidData());
+    auto bad = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+    EXPECT_TRUE(lipng::StreamDecoder::open(rstd::move(bad)).unwrap_err().is_InvalidData());
+}
+
+TEST(Png, StreamCanInspectAnimationWithoutDecodingIt) {
+    auto encoded = one_pixel_png();
+    append_chunk(encoded, "acTL"_bytes, "\x00\x00\x00\x01\x00\x00\x00\x00"_bytes);
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    auto input    = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+    auto rejected = lipng::StreamDecoder::open(rstd::move(input));
+    ASSERT_TRUE(rejected.is_err());
+    EXPECT_TRUE(rejected.unwrap_err().is_UnsupportedAnimation());
+
+    auto inspect = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+    auto stream =
+        lipng::StreamDecoder::open(rstd::move(inspect), { .inspect_animation = true }).unwrap();
+    EXPECT_TRUE(stream.info().animated);
+    array<u8, 1> row;
+    EXPECT_TRUE(stream.read_row(row.as_mut_slice()).unwrap_err().is_UnsupportedAnimation());
+    EXPECT_TRUE(stream.finish().unwrap_err().is_UnsupportedAnimation());
+    EXPECT_TRUE(rstd::move(stream).decode().unwrap_err().is_UnsupportedAnimation());
+}
+
+TEST(Png, StreamWorkingLimitIncludesCallerReservation) {
+    auto encoded = one_pixel_png();
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    for (auto budget : { 6u, 7u }) {
+        auto input  = Box<dyn<rstd::io::Read>>::make(rstd::io::Cursor(encoded.as_slice()));
+        auto stream = lipng::StreamDecoder::open(rstd::move(input), {}, usize(budget)).unwrap();
+        EXPECT_TRUE(stream.reserve_working_bytes(usize(8)).unwrap_err().is_LimitExceeded());
+        ASSERT_TRUE(stream.reserve_working_bytes(usize(4)).is_ok());
+        array<u8, 1> row;
+        auto         read = stream.read_row(row.as_mut_slice());
+        if (budget == 6) {
+            EXPECT_TRUE(read.unwrap_err().is_LimitExceeded());
+        } else {
+            ASSERT_TRUE(read.is_ok());
+            EXPECT_EQ(row.as_slice(), "\x7a"_bytes);
+            EXPECT_TRUE(stream.reserve_working_bytes(usize(1)).unwrap_err().is_InvalidState());
+            EXPECT_TRUE(stream.finish().is_ok());
+        }
+    }
+}
+
+TEST(Png, StreamCanChargeFixedWorkingAllocations) {
+    auto encoded = one_pixel_png();
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "IEND"_bytes, {});
+    const lipng::DecodeLimits limits { .account_fixed_working_bytes = true };
+    const auto                workspace = licompto::ZlibDecoder::workspace_bytes();
+    usize                     read {};
+    auto                      source = [&] {
+        return Box<dyn<rstd::io::Read>>::make(
+            ShortPngInput { encoded.as_slice(), mut_ref<usize>::from_ref(read) });
+    };
+
+    auto no_stream = lipng::StreamDecoder::open(source(), limits, usize(1));
+    ASSERT_TRUE(no_stream.is_err());
+    EXPECT_TRUE(no_stream.unwrap_err().is_LimitExceeded());
+    EXPECT_EQ(read, usize(0));
+    auto no_inflater = lipng::StreamDecoder::open(source(), limits, workspace);
+    ASSERT_TRUE(no_inflater.is_err());
+    EXPECT_TRUE(no_inflater.unwrap_err().is_LimitExceeded());
+    EXPECT_EQ(read, usize(41));
+
+    read        = {};
+    auto stream = lipng::StreamDecoder::open(source(), limits, usize(1 << 20)).unwrap();
+    EXPECT_TRUE(
+        stream.reserve_working_bytes(usize(1 << 20) - workspace).unwrap_err().is_LimitExceeded());
+    EXPECT_TRUE(stream.reserve_working_bytes(usize(4)).is_ok());
+    array<u8, 1> row;
+    ASSERT_TRUE(stream.read_row(row.as_mut_slice()).is_ok());
+    EXPECT_EQ(row.as_slice(), "\x7a"_bytes);
+    EXPECT_TRUE(stream.finish().is_ok());
+}
+
 TEST(Png, StreamFinishDrainsLargeIdatWithRowBudget) {
     auto image = test_pixels({ ColorType::Grayscale, 8, 1 }, 31, 540, Interlace::None);
     lipng::EncodeOptions options;

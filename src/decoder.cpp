@@ -351,14 +351,14 @@ auto accept_chunk(Image& image, ChunkOrder& order, ChunkHeader chunk, slice<u8> 
     }
     case tag("IHDR"): return Err(Error::InvalidData());
     case tag("acTL"):
-        if (order.saw_data || order.animated || payload.len() != usize(8) ||
+        if (order.saw_data || image.header.animated || payload.len() != usize(8) ||
             read_u32(payload, usize()) == 0)
             return Err(Error::InvalidData());
-        order.animated = true;
+        image.header.animated = true;
         return Ok(None());
     case tag("fcTL"):
     case tag("fdAT"):
-        if (order.animated) return Ok(None());
+        if (image.header.animated) return Ok(None());
         [[fallthrough]];
     default: {
         if (! is_ancillary(kind)) return Err(Error::UnsupportedChunk());
@@ -371,6 +371,15 @@ auto accept_chunk(Image& image, ChunkOrder& order, ChunkHeader chunk, slice<u8> 
                                        has_palette || image.header.color_type == ColorType::Indexed,
                                        order.ancillary);
         if (checked.is_err()) return Err(checked.unwrap_err());
+        if (kind == tag("sRGB")) {
+            if (payload.len() != usize(1) || payload[usize()] > u8(3))
+                return Err(Error::InvalidData());
+            image.header.srgb = true;
+        } else if (kind == tag("iCCP")) {
+            image.header.has_icc_profile = true;
+        } else if (kind == tag("gAMA") || kind == tag("cHRM")) {
+            image.header.has_gamma_or_chromaticities = true;
+        }
         return Ok(Some(location));
     }
     }
@@ -421,7 +430,6 @@ auto Decoder::open(slice<u8> input, DecodeLimits limits) -> PngResult<Decoder> {
         if (accepted.is_err()) return Err(rstd::move(accepted.unwrap_err()).at(start));
         if (kind == tag("IEND")) {
             if (position != input.len()) return Err(Error::InvalidData().at(start));
-            decoder.animated_ = order.animated;
             return Ok(rstd::move(decoder));
         }
         if (kind == tag("IDAT")) {
@@ -444,7 +452,7 @@ auto Decoder::open(slice<u8> input, DecodeLimits limits) -> PngResult<Decoder> {
 auto Decoder::decode() && -> PngResult<Image> {
     if (consumed_ || data_.is_empty()) return Err(Error::InvalidState());
     consumed_ = true;
-    if (animated_) return Err(Error::UnsupportedAnimation());
+    if (is_animated()) return Err(Error::UnsupportedAnimation());
     auto size  = layout_.inflated_bytes;
     auto codec = licompto::ZlibDecoder::make({ { u64(size.to_primitive()) } });
     if (codec.is_err()) return Err(Error::Codec(codec.unwrap_err()));

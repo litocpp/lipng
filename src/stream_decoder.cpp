@@ -147,7 +147,39 @@ struct StreamDecoderState {
         return accepted;
     }
 
+    auto retain_chunk(ChunkLocation location, slice<u8> prefetched = {}) -> PngResult<empty> {
+        auto charged = charge(usize(sizeof(Chunk)));
+        if (charged.is_err()) return charged;
+        Chunk metadata { chunk_name(chunk.kind), {}, location };
+        auto  reserved = allocate(metadata.data, chunk.size);
+        if (reserved.is_err()) return reserved;
+        if (prefetched.is_empty()) {
+            auto read = payload(metadata.data.deref_mut());
+            if (read.is_err()) return read;
+            auto checked = check_crc();
+            if (checked.is_err()) return checked;
+        } else {
+            rstd::slice_::copy_from_slice(metadata.data.deref_mut(), prefetched);
+        }
+        if (image.ancillary.try_reserve(usize(1)).is_err())
+            return Err(Error::Allocation().at(chunk_offset));
+        image.ancillary.push(rstd::move(metadata));
+        return Ok(empty {});
+    }
+
     auto read_metadata(bool retain) -> PngResult<empty> {
+        if (chunk.kind == tag("sRGB")) {
+            if (chunk.size != usize(1)) return Err(Error::InvalidData().at(chunk_offset));
+            array<u8, 1> intent;
+            auto         read = payload(intent.as_mut_slice());
+            if (read.is_err()) return read;
+            auto checked = check_crc();
+            if (checked.is_err()) return checked;
+            auto accepted = accept(intent.as_slice());
+            if (accepted.is_err()) return Err(accepted.unwrap_err());
+            return retain ? retain_chunk(accepted.unwrap().unwrap(), intent.as_slice())
+                          : Ok(empty {});
+        }
         if (chunk.kind == tag("PLTE") || chunk.kind == tag("tRNS") || chunk.kind == tag("acTL")) {
             auto capacity = chunk.kind == tag("PLTE")   ? usize(768)
                             : chunk.kind == tag("tRNS") ? usize(256)
@@ -167,20 +199,7 @@ struct StreamDecoderState {
         if (accepted.is_err()) return Err(accepted.unwrap_err());
         auto location = accepted.unwrap();
         if (! retain || location.is_none()) return drain_chunk();
-
-        auto charged = charge(usize(sizeof(Chunk)));
-        if (charged.is_err()) return charged;
-        Chunk metadata { chunk_name(chunk.kind), {}, location.unwrap() };
-        auto  reserved = allocate(metadata.data, chunk.size);
-        if (reserved.is_err()) return reserved;
-        auto read = payload(metadata.data.deref_mut());
-        if (read.is_err()) return read;
-        auto checked = check_crc();
-        if (checked.is_err()) return checked;
-        if (image.ancillary.try_reserve(usize(1)).is_err())
-            return Err(Error::Allocation().at(chunk_offset));
-        image.ancillary.push(rstd::move(metadata));
-        return Ok(empty {});
+        return retain_chunk(location.unwrap());
     }
 
     auto open() -> PngResult<empty> {
@@ -211,9 +230,15 @@ struct StreamDecoderState {
             }
             auto loaded = read_metadata(true);
             if (loaded.is_err()) return loaded;
-            if (order.animated) return Err(Error::UnsupportedAnimation().at(chunk_offset));
+            if (image.header.animated && ! limits.inspect_animation)
+                return Err(Error::UnsupportedAnimation().at(chunk_offset));
         }
 
+        if (image.header.animated) return Ok(empty {});
+        if (limits.account_fixed_working_bytes) {
+            auto charged = charge(licompto::ZlibDecoder::workspace_bytes());
+            if (charged.is_err()) return charged;
+        }
         auto made = licompto::ZlibDecoder::make({ { u64(layout.inflated_bytes.to_primitive()) } });
         if (made.is_err()) return Err(Error::Codec(made.unwrap_err()).at(chunk_offset));
         zlib = Some(made.unwrap());
@@ -376,6 +401,11 @@ StreamDecoder::~StreamDecoder() = default;
 auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
                          DecodeLimits             limits,
                          usize                    max_working_bytes) -> PngResult<StreamDecoder> {
+    if (limits.account_fixed_working_bytes) {
+        auto fixed_bytes = usize(sizeof(StreamDecoderState));
+        if (fixed_bytes > max_working_bytes) return Err(Error::LimitExceeded());
+        max_working_bytes -= fixed_bytes;
+    }
     auto made = Box<StreamDecoderState>::try_make(rstd::move(input), limits, max_working_bytes);
     if (made.is_err()) return Err(Error::Allocation());
     auto state  = made.unwrap();
@@ -394,9 +424,17 @@ auto StreamDecoder::pixel_format() const noexcept -> licolor::PixelFormat {
     return expanded_format((*state_)->image);
 }
 
+auto StreamDecoder::reserve_working_bytes(usize bytes) -> PngResult<empty> {
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete ||
+        (*state_)->rows_read != usize())
+        return Err(Error::InvalidState());
+    return (*state_)->charge(bytes);
+}
+
 auto StreamDecoder::read_row(mut_ref<u8[]> output) -> PngResult<empty> {
     if (state_.is_none() || (*state_)->failed || (*state_)->complete)
         return Err(Error::InvalidState());
+    if (info().animated) return Err(Error::UnsupportedAnimation());
     if ((*state_)->image.header.interlace != Interlace::None)
         return Err(Error::UnsupportedInterlace());
     if ((*state_)->rows_read == usize(info().height.to_primitive()))
@@ -413,6 +451,7 @@ auto StreamDecoder::read_row(mut_ref<u8[]> output) -> PngResult<empty> {
 auto StreamDecoder::finish() -> PngResult<empty> {
     if (state_.is_none() || (*state_)->failed) return Err(Error::InvalidState());
     if ((*state_)->complete) return Ok(empty {});
+    if (info().animated) return Err(Error::UnsupportedAnimation());
     if ((*state_)->image.header.interlace != Interlace::None) {
         auto finished           = (*state_)->decode_all(false);
         (*state_)->image.pixels = {};
@@ -435,6 +474,7 @@ auto StreamDecoder::decode() && -> PngResult<Image> {
     if (state_.is_none() || (*state_)->failed || (*state_)->complete ||
         (*state_)->rows_read != usize())
         return Err(Error::InvalidState());
+    if (info().animated) return Err(Error::UnsupportedAnimation());
     auto finished = (*state_)->decode_all(true);
     if (finished.is_err()) {
         (*state_)->failed = true;

@@ -68,6 +68,10 @@ struct Header {
     ColorType color_type = ColorType::Rgba;
     u8        bit_depth { 8 };
     Interlace interlace = Interlace::None;
+    bool      srgb {};
+    bool      has_icc_profile {};
+    bool      has_gamma_or_chromaticities {};
+    bool      animated {};
 };
 
 using licolor::Rgb8;
@@ -105,6 +109,9 @@ struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_image_bytes { 256 * 1024 * 1024 };
     usize max_chunks { 65536 };
+    bool  inspect_animation {};
+    // Includes the fixed stream and inflater allocations in the stream working budget.
+    bool account_fixed_working_bytes {};
 };
 
 struct EncodeOptions {
