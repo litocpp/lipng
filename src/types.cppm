@@ -87,22 +87,26 @@ enum class ChunkLocation
     AfterData
 };
 
+using rstd::alloc::SharedAllocator;
+template<typename T>
+using PngBuffer = ::alloc::vec::Vec<T, SharedAllocator>;
+
 struct Chunk {
     array<u8, 4>  type;
-    Vec<u8>       data;
+    PngBuffer<u8> data;
     ChunkLocation location = ChunkLocation::BeforeData;
 };
 
 struct Image {
     Header header;
     // Top-down packed rows, most-significant bits first, with big-endian 16-bit samples.
-    Vec<u8>   pixels;
-    Vec<Rgb8> palette;
+    PngBuffer<u8> pixels;
+    PngBuffer<Rgb8> palette;
     // Omitted palette alpha values are opaque.
-    Vec<u8> palette_alpha;
+    PngBuffer<u8> palette_alpha;
     // For grayscale only the first component (red) is used.
     Option<TransparentColor> transparent_color;
-    Vec<Chunk>               ancillary;
+    PngBuffer<Chunk>         ancillary;
 };
 
 struct DecodeLimits {

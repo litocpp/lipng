@@ -208,7 +208,7 @@ auto filter_adaptive(slice<u8>     current,
     return best;
 }
 
-auto size_buffer(Vec<u8>& buffer, usize size) -> bool {
+auto size_buffer(auto& buffer, usize size) -> bool {
     if (buffer.try_reserve_exact(size).is_err()) return false;
     buffer.resize(size, u8());
     return true;
@@ -313,11 +313,12 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
     return Ok(rstd::move(output));
 }
 
-auto unpack_scanlines(const Header& header, const Layout& layout, slice<u8> filtered)
-    -> PngResult<Vec<u8>> {
+auto unpack_scanlines(const Header& header, const Layout& layout, slice<u8> filtered,
+                      const SharedAllocator& working = {})
+    -> PngResult<PngBuffer<u8>> {
     if (filtered.len() != layout.inflated_bytes) return Err(Error::InvalidData());
-    Vec<u8>           output;
-    array<Vec<u8>, 2> rows;
+    PngBuffer<u8> output(working.clone());
+    array<PngBuffer<u8>, 2> rows { PngBuffer<u8>(working.clone()), PngBuffer<u8>(working.clone()) };
     if (! size_buffer(output, layout.pixel_bytes) ||
         (header.interlace == Interlace::Adam7 && (! size_buffer(rows[usize()], layout.row_bytes) ||
                                                   ! size_buffer(rows[usize(1)], layout.row_bytes))))

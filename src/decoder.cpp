@@ -126,7 +126,7 @@ auto check_ancillary(uint32_t      kind,
     return Ok(empty {});
 }
 
-auto append(Vec<u8>& output, slice<u8> bytes) -> PngResult<empty> {
+auto append(auto& output, slice<u8> bytes) -> PngResult<empty> {
     if (output.try_reserve(bytes.len()).is_err()) return Err(Error::Allocation());
     output.extend_from_slice(bytes);
     return Ok(empty {});
@@ -630,7 +630,8 @@ void expand_row(const Image& image, slice<u8> row, mut_ref<u8[]> output) {
     }
 }
 
-auto to_pixels(const Image& image, usize max_output_bytes) -> PngResult<licolor::PixelBuffer> {
+auto to_pixels(const Image& image, usize max_output_bytes, SharedAllocator output_memory)
+    -> PngResult<licolor::PixelBuffer> {
     auto geometry = make_layout(image.header, usize(~rstd::size_t(0)));
     if (geometry.is_err()) return Err(geometry.unwrap_err());
     auto layout = geometry.unwrap();
@@ -640,7 +641,8 @@ auto to_pixels(const Image& image, usize max_output_bytes) -> PngResult<licolor:
     if (indices.is_err()) return Err(indices.unwrap_err());
 
     auto pixels = licolor::PixelBuffer::make(
-        image.header.width, image.header.height, expanded_format(image), max_output_bytes);
+        image.header.width, image.header.height, expanded_format(image), max_output_bytes,
+        rstd::move(output_memory));
     if (pixels.is_err()) return Err(pixel_buffer_error(pixels.unwrap_err()));
     auto output = pixels.unwrap();
     {

@@ -25,7 +25,7 @@ auto read_u16(slice<u8> bytes, usize start) noexcept -> u16 {
                bytes[start + usize(1)].to_primitive());
 }
 
-void put_u16(Vec<u8>& bytes, u16 value) {
+void put_u16(auto& bytes, u16 value) {
     bytes.push(u8(value.to_primitive() >> 8));
     bytes.push(u8(value.to_primitive() & 255u));
 }

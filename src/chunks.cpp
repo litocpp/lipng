@@ -71,7 +71,7 @@ auto write_background(Chunk&                   chunk,
     return true;
 }
 
-auto write_significant_bits(Vec<u8>& output, slice<u8> data, Header from, Header to) -> bool {
+auto write_significant_bits(PngBuffer<u8>& output, slice<u8> data, Header from, Header to) -> bool {
     auto was_gray    = is_grayscale(from.color_type);
     auto is_gray     = is_grayscale(to.color_type);
     auto had_alpha   = has_alpha(from.color_type);
@@ -98,7 +98,7 @@ auto write_significant_bits(Vec<u8>& output, slice<u8> data, Header from, Header
     return true;
 }
 
-auto write_histogram(Vec<u8>& output, slice<u8> data, slice<u8> palette_map, usize count) -> bool {
+auto write_histogram(PngBuffer<u8>& output, slice<u8> data, slice<u8> palette_map, usize count) -> bool {
     if (palette_map.len() != count || data.len() != count * usize(2)) return false;
     output.resize(data.len(), u8());
     for (usize i {}; i < count; ++i) {

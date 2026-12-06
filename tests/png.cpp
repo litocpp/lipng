@@ -83,6 +83,12 @@ auto bytes(slice<u8> data) -> Vec<u8> {
     return copy;
 }
 
+auto image_bytes(slice<u8> data) -> lipng::PngBuffer<u8> {
+    lipng::PngBuffer<u8> copy;
+    copy.extend_from_slice(data);
+    return copy;
+}
+
 auto chunk_type(slice<u8> name) -> array<u8, 4> {
     return { name[usize(0)], name[usize(1)], name[usize(2)], name[usize(3)] };
 }
@@ -249,12 +255,12 @@ TEST(Png, TransparencyAndAncillaryPlacement) {
         Some(lipng::TransparentColor { u16(0x1234), u16(0x5678), u16(0x9abc) });
     image.palette.push({ u8(43), u8(54), u8(65) });
     image.ancillary.push({ chunk_type("gAMA"_bytes),
-                           bytes("\x00\x00\xb1\x8f"_bytes),
+                           image_bytes("\x00\x00\xb1\x8f"_bytes),
                            ChunkLocation::BeforePalette });
     image.ancillary.push(
-        { chunk_type("tEXt"_bytes), bytes("Name\0before"_bytes), ChunkLocation::BeforeData });
+        { chunk_type("tEXt"_bytes), image_bytes("Name\0before"_bytes), ChunkLocation::BeforeData });
     image.ancillary.push(
-        { chunk_type("vpAg"_bytes), bytes("after"_bytes), ChunkLocation::AfterData });
+        { chunk_type("vpAg"_bytes), image_bytes("after"_bytes), ChunkLocation::AfterData });
     auto png     = lipng::encode(image).unwrap();
     auto decoded = lipng::decode(png.as_slice()).unwrap();
     ASSERT_TRUE(decoded.transparent_color.is_some());
@@ -286,7 +292,7 @@ TEST(Png, OptimizePreservesHiddenRgbAndMetadata) {
     auto image = test_pixels({ ColorType::Rgba, 8, 4 }, 17, 11, Interlace::None);
     for (usize i { 3 }; i < image.pixels.len(); i += usize(4)) image.pixels[i] = u8(0);
     image.ancillary.push(
-        { chunk_type("tEXt"_bytes), bytes("Name\0keep"_bytes), ChunkLocation::AfterData });
+        { chunk_type("tEXt"_bytes), image_bytes("Name\0keep"_bytes), ChunkLocation::AfterData });
     auto original  = lipng::encode(image, { Filter::None, licompto::Compression::None }).unwrap();
     auto optimized = lipng::optimize(original.as_slice()).unwrap();
     EXPECT_LT(optimized.len(), original.len());
@@ -418,7 +424,7 @@ namespace
 {
 using lipng::InterlacePolicy;
 
-void put_sample16(Vec<u8>& pixels, usize index, unsigned value) {
+void put_sample16(lipng::PngBuffer<u8>& pixels, usize index, unsigned value) {
     pixels[index]            = sample_byte(value >> 8);
     pixels[index + usize(1)] = sample_byte(value);
 }
@@ -493,9 +499,9 @@ TEST(Png, ConvertsEqualRgbChannelsToGrayscaleWithMetadata) {
     }
     rgb.transparent_color = Some(lipng::TransparentColor { u16(0x1234), u16(0x1234), u16(0x1234) });
     rgb.ancillary.push(
-        { chunk_type("sBIT"_bytes), bytes("\x10\x10\x10"_bytes), ChunkLocation::BeforePalette });
+        { chunk_type("sBIT"_bytes), image_bytes("\x10\x10\x10"_bytes), ChunkLocation::BeforePalette });
     rgb.ancillary.push({ chunk_type("bKGD"_bytes),
-                         bytes("\x12\x34\x12\x34\x12\x34"_bytes),
+                         image_bytes("\x12\x34\x12\x34\x12\x34"_bytes),
                          ChunkLocation::BeforePalette });
     auto gray = optimized_image(rgb);
     EXPECT_TRUE(gray.header.color_type == ColorType::Grayscale);
@@ -508,7 +514,7 @@ TEST(Png, ConvertsEqualRgbChannelsToGrayscaleWithMetadata) {
     expect_samples(rgb, gray);
 
     rgb.ancillary.push(
-        { chunk_type("sRGB"_bytes), bytes("\x00"_bytes), ChunkLocation::BeforePalette });
+        { chunk_type("sRGB"_bytes), image_bytes("\x00"_bytes), ChunkLocation::BeforePalette });
     auto tagged = optimized_image(rgb);
     EXPECT_TRUE(tagged.header.color_type == ColorType::Rgb);
     expect_samples(rgb, tagged);
@@ -542,7 +548,7 @@ TEST(Png, IndexesExactTruecolorIncludingAlphaAndTransparentRgb) {
     }
     // A background color outside the pixel palette must remain expressible.
     image.ancillary.push({ chunk_type("bKGD"_bytes),
-                           bytes("\x25\x25\x76\x76\xad\xad"_bytes),
+                           image_bytes("\x25\x25\x76\x76\xad\xad"_bytes),
                            ChunkLocation::BeforePalette });
     auto indexed = optimized_image(image);
     ASSERT_TRUE(indexed.header.color_type == ColorType::Indexed);
@@ -596,7 +602,7 @@ TEST(Png, DeduplicatesPaletteAndRetainsReferencedBackground) {
     for (usize i {}; i < image.pixels.len(); ++i)
         image.pixels[i] = u8(random_byte(state).to_primitive() % 3);
     image.ancillary.push(
-        { chunk_type("bKGD"_bytes), bytes("\x03"_bytes), ChunkLocation::BeforeData });
+        { chunk_type("bKGD"_bytes), image_bytes("\x03"_bytes), ChunkLocation::BeforeData });
     auto reduced = optimized_image(image);
     EXPECT_EQ(reduced.palette.len(), usize(3));
     EXPECT_EQ(reduced.header.bit_depth, u8(2));
@@ -610,7 +616,7 @@ TEST(Png, PaletteReorderingRemapsHistogramAndBackground) {
     auto image = test_pixels({ ColorType::Indexed, 8, 1 }, 31, 17, Interlace::None);
     image.palette.clear();
     image.palette_alpha.clear();
-    Vec<u8> histogram;
+    lipng::PngBuffer<u8> histogram;
     for (unsigned i = 0; i < 256; ++i) {
         image.palette.push({ u8(i), sample_byte(i * 73), sample_byte(i * 37) });
         image.palette_alpha.push(u8(i == 255 ? 0 : 255));
@@ -622,7 +628,7 @@ TEST(Png, PaletteReorderingRemapsHistogramAndBackground) {
     image.ancillary.push(
         { chunk_type("hIST"_bytes), rstd::move(histogram), ChunkLocation::BeforeData });
     image.ancillary.push(
-        { chunk_type("bKGD"_bytes), bytes("\x15"_bytes), ChunkLocation::BeforeData });
+        { chunk_type("bKGD"_bytes), image_bytes("\x15"_bytes), ChunkLocation::BeforeData });
     auto sorted = optimized_image(image);
     ASSERT_EQ(sorted.palette.len(), usize(256));
     EXPECT_EQ(sorted.palette_alpha.as_slice(), "\x00"_bytes);
@@ -733,11 +739,11 @@ TEST(Png, SwitchesStaticInterlaceInBothDirections) {
 TEST(Png, ExportsSharedPixelsFromPackedPaletteAndGrayscale) {
     lipng::Image indexed;
     indexed.header = { u32(3), u32(1), ColorType::Indexed, u8(2), Interlace::None };
-    indexed.pixels = bytes("\x18"_bytes);
+    indexed.pixels = image_bytes("\x18"_bytes);
     indexed.palette.push({ u8(0x11), u8(0x22), u8(0x33) });
     indexed.palette.push({ u8(0x44), u8(0x55), u8(0x66) });
     indexed.palette.push({ u8(0x77), u8(0x88), u8(0x99) });
-    indexed.palette_alpha = bytes("\x00\x7f"_bytes);
+    indexed.palette_alpha = image_bytes("\x00\x7f"_bytes);
     auto pixels           = lipng::to_pixels(indexed).unwrap();
     EXPECT_TRUE(pixels.format() == licolor::PixelFormat::Rgba8);
     EXPECT_EQ(pixels.stride(), usize(12));
@@ -745,7 +751,7 @@ TEST(Png, ExportsSharedPixelsFromPackedPaletteAndGrayscale) {
 
     lipng::Image gray;
     gray.header            = { u32(3), u32(1), ColorType::Grayscale, u8(2), Interlace::None };
-    gray.pixels            = bytes("\x34"_bytes);
+    gray.pixels            = image_bytes("\x34"_bytes);
     gray.transparent_color = Some(lipng::TransparentColor { u16(1), {}, {} });
     auto expanded          = lipng::to_pixels(gray).unwrap();
     EXPECT_TRUE(expanded.format() == licolor::PixelFormat::GrayAlpha8);
@@ -755,7 +761,7 @@ TEST(Png, ExportsSharedPixelsFromPackedPaletteAndGrayscale) {
 TEST(Png, SharedPixelsPreserveSixteenBitChannels) {
     lipng::Image image;
     image.header = { u32(2), u32(1), ColorType::Rgb, u8(16), Interlace::None };
-    image.pixels = bytes("\x12\x34\x56\x78\x9a\xbc\x12\x35\x56\x78\x9a\xbc"_bytes);
+    image.pixels = image_bytes("\x12\x34\x56\x78\x9a\xbc\x12\x35\x56\x78\x9a\xbc"_bytes);
     image.transparent_color =
         Some(lipng::TransparentColor { u16(0x1234), u16(0x5678), u16(0x9abc) });
     auto pixels = lipng::to_pixels(image).unwrap();
@@ -987,9 +993,9 @@ TEST(Png, StreamFinishRejectsLateCrcAndTruncation) {
 TEST(Png, StreamAdam7ContinuesIntoNativeDecode) {
     auto image = test_pixels({ ColorType::Rgba, 16, 4 }, 13, 11, Interlace::Adam7);
     image.ancillary.push(
-        { chunk_type("tEXt"_bytes), bytes("A\0before"_bytes), ChunkLocation::BeforePalette });
+        { chunk_type("tEXt"_bytes), image_bytes("A\0before"_bytes), ChunkLocation::BeforePalette });
     image.ancillary.push(
-        { chunk_type("tEXt"_bytes), bytes("B\0after"_bytes), ChunkLocation::AfterData });
+        { chunk_type("tEXt"_bytes), image_bytes("B\0after"_bytes), ChunkLocation::AfterData });
     auto  encoded = lipng::encode(image).unwrap();
     usize read {};
     auto  source = Box<dyn<rstd::io::Read>>::make(

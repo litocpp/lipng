@@ -11,10 +11,22 @@ struct StreamDecoderState;
 export namespace lipng
 {
 class StreamDecoder {
-    Option<Box<StreamDecoderState>> state_;
-    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
+    using Storage = Box<StreamDecoderState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit StreamDecoder(Storage state) noexcept;
 
 public:
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open(Reader input, DecodeLimits limits = {},
+                     usize max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> PngResult<StreamDecoder> {
+        using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
+        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        if (owned.is_err()) return Err(Error::Allocation());
+        return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
+    }
+
     StreamDecoder(const StreamDecoder&)                    = delete;
     auto operator=(const StreamDecoder&) -> StreamDecoder& = delete;
     StreamDecoder(StreamDecoder&& other) noexcept;
@@ -24,9 +36,10 @@ public:
     // Owns one PNG stream, bounded by EOF, and parses through the first IDAT header.
     // The workspace limit covers dynamic pixel buffers and retained chunk data.
     // Enabling account_fixed_working_bytes also covers the stream and inflater state.
-    static auto open(Box<dyn<rstd::io::Read>> input,
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                      DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024))
+                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
+                     SharedAllocator working = {})
         -> PngResult<StreamDecoder>;
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;

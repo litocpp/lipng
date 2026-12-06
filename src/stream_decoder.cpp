@@ -23,9 +23,10 @@ auto remaining(mut_ref<u8[]> bytes, usize size) noexcept -> mut_ref<u8[]> {
 } // namespace
 
 struct StreamDecoderState {
-    Box<dyn<rstd::io::Read>>      input;
+    Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>      input;
     const DecodeLimits            limits;
     usize                         working_left;
+    SharedAllocator               working;
     Image                         image;
     Layout                        layout {};
     ChunkHeader                   chunk {};
@@ -40,14 +41,21 @@ struct StreamDecoderState {
     usize                         input_begin {};
     usize                         input_end {};
     usize                         rows_read {};
-    Vec<u8>                       row;
-    Vec<u8>                       previous;
+    PngBuffer<u8>                 row;
+    PngBuffer<u8>                 previous;
     bool                          zlib_done = false;
     bool                          complete  = false;
     bool                          failed    = false;
 
-    StreamDecoderState(Box<dyn<rstd::io::Read>> reader, DecodeLimits restrictions, usize working)
-        : input(rstd::move(reader)), limits(restrictions), working_left(working) {}
+    StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader, DecodeLimits restrictions, usize working_bytes,
+                       SharedAllocator working)
+        : input(rstd::move(reader)), limits(restrictions), working_left(working_bytes),
+          working(rstd::move(working)),
+          image { .pixels = PngBuffer<u8>(this->working.clone()),
+                  .palette = PngBuffer<Rgb8>(this->working.clone()),
+                  .palette_alpha = PngBuffer<u8>(this->working.clone()),
+                  .ancillary = PngBuffer<Chunk>(this->working.clone()) },
+          row(this->working.clone()), previous(this->working.clone()) {}
 
     auto read_some(mut_ref<u8[]> output) -> PngResult<usize> {
         for (;;) {
@@ -86,7 +94,7 @@ struct StreamDecoderState {
         return Ok(empty {});
     }
 
-    auto allocate(Vec<u8>& buffer, usize size) -> PngResult<empty> {
+    auto allocate(PngBuffer<u8>& buffer, usize size) -> PngResult<empty> {
         auto charged = charge(size);
         if (charged.is_err()) return charged;
         if (buffer.try_reserve_exact(size).is_err())
@@ -150,7 +158,7 @@ struct StreamDecoderState {
     auto retain_chunk(ChunkLocation location, slice<u8> prefetched = {}) -> PngResult<empty> {
         auto charged = charge(usize(sizeof(Chunk)));
         if (charged.is_err()) return charged;
-        Chunk metadata { chunk_name(chunk.kind), {}, location };
+        Chunk metadata { chunk_name(chunk.kind), PngBuffer<u8>(working.clone()), location };
         auto  reserved = allocate(metadata.data, chunk.size);
         if (reserved.is_err()) return reserved;
         if (prefetched.is_empty()) {
@@ -239,7 +247,8 @@ struct StreamDecoderState {
             auto charged = charge(licompto::ZlibDecoder::workspace_bytes());
             if (charged.is_err()) return charged;
         }
-        auto made = licompto::ZlibDecoder::make({ { u64(layout.inflated_bytes.to_primitive()) } });
+        auto made = licompto::ZlibDecoder::make({ { u64(layout.inflated_bytes.to_primitive()) } },
+                                                working.clone());
         if (made.is_err()) return Err(Error::Codec(made.unwrap_err()).at(chunk_offset));
         zlib = Some(made.unwrap());
         return Ok(empty {});
@@ -362,7 +371,7 @@ struct StreamDecoderState {
     }
 
     auto decode_all(bool retain) -> PngResult<empty> {
-        Vec<u8> filtered;
+        PngBuffer<u8> filtered(working.clone());
         auto    allocated = allocate(filtered, layout.inflated_bytes);
         if (allocated.is_err()) return allocated;
         auto charged = charge(layout.pixel_bytes);
@@ -377,14 +386,14 @@ struct StreamDecoderState {
         if (read.is_err()) return read;
         auto finished = finish_container(retain);
         if (finished.is_err()) return finished;
-        auto unpacked = unpack_scanlines(image.header, layout, filtered.as_slice());
+        auto unpacked = unpack_scanlines(image.header, layout, filtered.as_slice(), working);
         if (unpacked.is_err()) return Err(unpacked.unwrap_err());
         image.pixels = unpacked.unwrap();
         return validate_indices(image, layout);
     }
 };
 
-StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+StreamDecoder::StreamDecoder(Storage state) noexcept
     : state_(Some(rstd::move(state))) {
 }
 
@@ -398,15 +407,18 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 
 StreamDecoder::~StreamDecoder() = default;
 
-auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
+auto StreamDecoder::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                          DecodeLimits             limits,
-                         usize                    max_working_bytes) -> PngResult<StreamDecoder> {
+                         usize                    max_working_bytes,
+                         SharedAllocator          working) -> PngResult<StreamDecoder> {
     if (limits.account_fixed_working_bytes) {
         auto fixed_bytes = usize(sizeof(StreamDecoderState));
         if (fixed_bytes > max_working_bytes) return Err(Error::LimitExceeded());
         max_working_bytes -= fixed_bytes;
     }
-    auto made = Box<StreamDecoderState>::try_make(rstd::move(input), limits, max_working_bytes);
+    auto control = working.clone();
+    auto made = Storage::try_make_in(rstd::move(control), rstd::move(input), limits,
+                                     max_working_bytes, rstd::move(working));
     if (made.is_err()) return Err(Error::Allocation());
     auto state  = made.unwrap();
     auto opened = state->open();
