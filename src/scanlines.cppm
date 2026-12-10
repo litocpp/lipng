@@ -313,11 +313,12 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
     return Ok(rstd::move(output));
 }
 
-auto unpack_scanlines(const Header& header, const Layout& layout, slice<u8> filtered,
-                      const SharedAllocator& working = {})
-    -> PngResult<PngBuffer<u8>> {
+auto unpack_scanlines(const Header&          header,
+                      const Layout&          layout,
+                      slice<u8>              filtered,
+                      const SharedAllocator& working = {}) -> PngResult<PngBuffer<u8>> {
     if (filtered.len() != layout.inflated_bytes) return Err(Error::InvalidData());
-    PngBuffer<u8> output(working.clone());
+    PngBuffer<u8>           output(working.clone());
     array<PngBuffer<u8>, 2> rows { PngBuffer<u8>(working.clone()), PngBuffer<u8>(working.clone()) };
     if (! size_buffer(output, layout.pixel_bytes) ||
         (header.interlace == Interlace::Adam7 && (! size_buffer(rows[usize()], layout.row_bytes) ||

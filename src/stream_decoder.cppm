@@ -18,11 +18,12 @@ class StreamDecoder {
 public:
     template<typename Reader>
         requires rstd::Impled<Reader, rstd::io::Read>
-    static auto open(Reader input, DecodeLimits limits = {},
-                     usize max_working_bytes = usize(256 * 1024 * 1024),
+    static auto open(Reader                       input,
+                     DecodeLimits                 limits            = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
                      rstd::alloc::SharedAllocator working = {}) -> PngResult<StreamDecoder> {
         using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
-        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        auto owned    = ReadBox::try_make_in(working.clone(), rstd::move(input));
         if (owned.is_err()) return Err(Error::Allocation());
         return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
     }
@@ -37,13 +38,12 @@ public:
     // The workspace limit covers dynamic pixel buffers and retained chunk data.
     // Enabling account_fixed_working_bytes also covers the stream and inflater state.
     static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
-                     DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
-                     SharedAllocator working = {})
-        -> PngResult<StreamDecoder>;
-    auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
-    auto info() const&& -> const Header& = delete;
-    auto pixel_format() const noexcept -> licolor::PixelFormat;
+                     DecodeLimits                                           limits = {},
+                     usize           max_working_bytes = usize(256 * 1024 * 1024),
+                     SharedAllocator working           = {}) -> PngResult<StreamDecoder>;
+    auto        info() const& noexcept [[clang::lifetimebound]] -> const Header&;
+    auto        info() const&& -> const Header& = delete;
+    auto        pixel_format() const noexcept -> licolor::PixelFormat;
     // Charges concurrent caller buffers against the working limit before consuming rows.
     auto reserve_working_bytes(usize bytes) -> PngResult<empty>;
     // The destination must hold exactly one expanded row of a non-interlaced PNG.

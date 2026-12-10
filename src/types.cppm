@@ -100,7 +100,7 @@ struct Chunk {
 struct Image {
     Header header;
     // Top-down packed rows, most-significant bits first, with big-endian 16-bit samples.
-    PngBuffer<u8> pixels;
+    PngBuffer<u8>   pixels;
     PngBuffer<Rgb8> palette;
     // Omitted palette alpha values are opaque.
     PngBuffer<u8> palette_alpha;

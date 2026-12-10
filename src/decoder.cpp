@@ -640,9 +640,11 @@ auto to_pixels(const Image& image, usize max_output_bytes, SharedAllocator outpu
     auto indices = validate_indices(image, layout);
     if (indices.is_err()) return Err(indices.unwrap_err());
 
-    auto pixels = licolor::PixelBuffer::make(
-        image.header.width, image.header.height, expanded_format(image), max_output_bytes,
-        rstd::move(output_memory));
+    auto pixels = licolor::PixelBuffer::make(image.header.width,
+                                             image.header.height,
+                                             expanded_format(image),
+                                             max_output_bytes,
+                                             rstd::move(output_memory));
     if (pixels.is_err()) return Err(pixel_buffer_error(pixels.unwrap_err()));
     auto output = pixels.unwrap();
     {

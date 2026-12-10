@@ -31,7 +31,7 @@ auto decode(slice<u8> input, DecodeLimits limits = {}) -> PngResult<Image>;
 auto encode(const Image& image, EncodeOptions options = {}) -> PngResult<Vec<u8>>;
 auto optimize(slice<u8> input, OptimizeOptions options = {}) -> PngResult<Vec<u8>>;
 // Expands stored samples to interleaved pixels, retaining 16-bit precision and straight alpha.
-auto to_pixels(const Image& image, usize max_output_bytes = usize(256 * 1024 * 1024),
-               SharedAllocator output = {})
-    -> PngResult<licolor::PixelBuffer>;
+auto to_pixels(const Image&    image,
+               usize           max_output_bytes = usize(256 * 1024 * 1024),
+               SharedAllocator output           = {}) -> PngResult<licolor::PixelBuffer>;
 } // namespace lipng

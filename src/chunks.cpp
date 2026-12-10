@@ -98,7 +98,8 @@ auto write_significant_bits(PngBuffer<u8>& output, slice<u8> data, Header from, 
     return true;
 }
 
-auto write_histogram(PngBuffer<u8>& output, slice<u8> data, slice<u8> palette_map, usize count) -> bool {
+auto write_histogram(PngBuffer<u8>& output, slice<u8> data, slice<u8> palette_map, usize count)
+    -> bool {
     if (palette_map.len() != count || data.len() != count * usize(2)) return false;
     output.resize(data.len(), u8());
     for (usize i {}; i < count; ++i) {

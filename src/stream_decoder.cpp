@@ -23,39 +23,44 @@ auto remaining(mut_ref<u8[]> bytes, usize size) noexcept -> mut_ref<u8[]> {
 } // namespace
 
 struct StreamDecoderState {
-    Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>      input;
-    const DecodeLimits            limits;
-    usize                         working_left;
-    SharedAllocator               working;
-    Image                         image;
-    Layout                        layout {};
-    ChunkHeader                   chunk {};
-    ChunkOrder                    order;
-    usize                         position {};
-    usize                         chunk_offset {};
-    usize                         chunk_count {};
-    usize                         chunk_left {};
-    licrypto::Crc32Ieee           crc = licrypto::Crc32Ieee::make();
-    Option<licompto::ZlibDecoder> zlib;
-    array<u8, 8192>               compressed;
-    usize                         input_begin {};
-    usize                         input_end {};
-    usize                         rows_read {};
-    PngBuffer<u8>                 row;
-    PngBuffer<u8>                 previous;
-    bool                          zlib_done = false;
-    bool                          complete  = false;
-    bool                          failed    = false;
+    Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input;
+    const DecodeLimits                                     limits;
+    usize                                                  working_left;
+    SharedAllocator                                        working;
+    Image                                                  image;
+    Layout                                                 layout {};
+    ChunkHeader                                            chunk {};
+    ChunkOrder                                             order;
+    usize                                                  position {};
+    usize                                                  chunk_offset {};
+    usize                                                  chunk_count {};
+    usize                                                  chunk_left {};
+    licrypto::Crc32Ieee                                    crc = licrypto::Crc32Ieee::make();
+    Option<licompto::ZlibDecoder>                          zlib;
+    array<u8, 8192>                                        compressed;
+    usize                                                  input_begin {};
+    usize                                                  input_end {};
+    usize                                                  rows_read {};
+    PngBuffer<u8>                                          row;
+    PngBuffer<u8>                                          previous;
+    bool                                                   zlib_done = false;
+    bool                                                   complete  = false;
+    bool                                                   failed    = false;
 
-    StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader, DecodeLimits restrictions, usize working_bytes,
-                       SharedAllocator working)
-        : input(rstd::move(reader)), limits(restrictions), working_left(working_bytes),
+    StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader,
+                       DecodeLimits                                           restrictions,
+                       usize                                                  working_bytes,
+                       SharedAllocator                                        working)
+        : input(rstd::move(reader)),
+          limits(restrictions),
+          working_left(working_bytes),
           working(rstd::move(working)),
-          image { .pixels = PngBuffer<u8>(this->working.clone()),
-                  .palette = PngBuffer<Rgb8>(this->working.clone()),
+          image { .pixels        = PngBuffer<u8>(this->working.clone()),
+                  .palette       = PngBuffer<Rgb8>(this->working.clone()),
                   .palette_alpha = PngBuffer<u8>(this->working.clone()),
-                  .ancillary = PngBuffer<Chunk>(this->working.clone()) },
-          row(this->working.clone()), previous(this->working.clone()) {}
+                  .ancillary     = PngBuffer<Chunk>(this->working.clone()) },
+          row(this->working.clone()),
+          previous(this->working.clone()) {}
 
     auto read_some(mut_ref<u8[]> output) -> PngResult<usize> {
         for (;;) {
@@ -372,7 +377,7 @@ struct StreamDecoderState {
 
     auto decode_all(bool retain) -> PngResult<empty> {
         PngBuffer<u8> filtered(working.clone());
-        auto    allocated = allocate(filtered, layout.inflated_bytes);
+        auto          allocated = allocate(filtered, layout.inflated_bytes);
         if (allocated.is_err()) return allocated;
         auto charged = charge(layout.pixel_bytes);
         if (charged.is_err()) return charged;
@@ -393,8 +398,7 @@ struct StreamDecoderState {
     }
 };
 
-StreamDecoder::StreamDecoder(Storage state) noexcept
-    : state_(Some(rstd::move(state))) {
+StreamDecoder::StreamDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
 }
 
 StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept: state_(other.state_.take()) {
@@ -408,17 +412,17 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
-                         DecodeLimits             limits,
-                         usize                    max_working_bytes,
-                         SharedAllocator          working) -> PngResult<StreamDecoder> {
+                         DecodeLimits                                           limits,
+                         usize                                                  max_working_bytes,
+                         SharedAllocator working) -> PngResult<StreamDecoder> {
     if (limits.account_fixed_working_bytes) {
         auto fixed_bytes = usize(sizeof(StreamDecoderState));
         if (fixed_bytes > max_working_bytes) return Err(Error::LimitExceeded());
         max_working_bytes -= fixed_bytes;
     }
     auto control = working.clone();
-    auto made = Storage::try_make_in(rstd::move(control), rstd::move(input), limits,
-                                     max_working_bytes, rstd::move(working));
+    auto made    = Storage::try_make_in(
+        rstd::move(control), rstd::move(input), limits, max_working_bytes, rstd::move(working));
     if (made.is_err()) return Err(Error::Allocation());
     auto state  = made.unwrap();
     auto opened = state->open();

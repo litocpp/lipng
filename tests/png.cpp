@@ -498,8 +498,9 @@ TEST(Png, ConvertsEqualRgbChannelsToGrayscaleWithMetadata) {
         for (usize c {}; c < usize(6); c += usize(2)) put_sample16(rgb.pixels, i + c, value);
     }
     rgb.transparent_color = Some(lipng::TransparentColor { u16(0x1234), u16(0x1234), u16(0x1234) });
-    rgb.ancillary.push(
-        { chunk_type("sBIT"_bytes), image_bytes("\x10\x10\x10"_bytes), ChunkLocation::BeforePalette });
+    rgb.ancillary.push({ chunk_type("sBIT"_bytes),
+                         image_bytes("\x10\x10\x10"_bytes),
+                         ChunkLocation::BeforePalette });
     rgb.ancillary.push({ chunk_type("bKGD"_bytes),
                          image_bytes("\x12\x34\x12\x34\x12\x34"_bytes),
                          ChunkLocation::BeforePalette });
