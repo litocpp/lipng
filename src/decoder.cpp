@@ -386,14 +386,61 @@ auto accept_chunk(Image& image, ChunkOrder& order, ChunkHeader chunk, slice<u8> 
     }
 }
 
+namespace
+{
+template<unsigned Depth>
+constexpr auto max_packed_index = [] {
+    array<unsigned char, 256> table {};
+    constexpr auto            mask = (1u << Depth) - 1;
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        unsigned largest = 0;
+        for (unsigned shift = 0; shift < 8; shift += Depth)
+            largest = rstd::cmp::max(largest, (byte >> shift) & mask);
+        table[usize(byte)] = static_cast<unsigned char>(largest);
+    }
+    return table;
+}();
+
+template<unsigned Depth>
+auto check_packed_indices(slice<u8> row, rstd::size_t width, usize palette_size)
+    -> PngResult<empty> {
+    constexpr unsigned samples_per_byte = 8 / Depth;
+    const auto         full             = width / samples_per_byte;
+    const auto         limit            = palette_size.to_primitive();
+    const auto         largest          = [](unsigned byte) -> unsigned {
+        if constexpr (Depth == 8)
+            return byte;
+        else
+            return max_packed_index<Depth>[usize(byte)];
+    };
+    // The validated layout guarantees the full bytes and any partial last byte.
+    [[unsafe]] {
+        const auto* input = reinterpret_cast<const unsigned char*>(row.as_raw_ptr());
+        for (rstd::size_t i = 0; i < full; ++i)
+            if (largest(input[i]) >= limit) return Err(Error::InvalidData());
+        if constexpr (Depth != 8) {
+            const auto tail = width % samples_per_byte;
+            if (tail != 0 && largest(input[full] >> ((samples_per_byte - tail) * Depth)) >= limit)
+                return Err(Error::InvalidData());
+        }
+    }
+    return Ok(empty {});
+}
+} // namespace
+
 auto validate_row_indices(const Image& image, slice<u8> row) -> PngResult<empty> {
     if (image.header.color_type != ColorType::Indexed) return Ok(empty {});
     auto depth = image.header.bit_depth.to_primitive();
-    auto size  = image.palette.len().to_primitive();
-    if (size == (1u << depth)) return Ok(empty {});
-    for (rstd::size_t x = 0; x < image.header.width.to_primitive(); ++x)
-        if (packed_sample(row, x, depth) >= size) return Err(Error::InvalidData());
-    return Ok(empty {});
+    auto size  = image.palette.len();
+    if (size == usize(1u << depth)) return Ok(empty {});
+    const auto width = image.header.width.to_primitive();
+    switch (depth) {
+    case 1: return check_packed_indices<1>(row, width, size);
+    case 2: return check_packed_indices<2>(row, width, size);
+    case 4: return check_packed_indices<4>(row, width, size);
+    case 8: return check_packed_indices<8>(row, width, size);
+    default: return Err(Error::InvalidData());
+    }
 }
 
 auto can_rewrite(const Image& image) noexcept -> bool {

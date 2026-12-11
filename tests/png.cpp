@@ -156,6 +156,59 @@ TEST(Png, LegalColorsDepthsFiltersAndAdam7) {
     }
 }
 
+TEST(Png, PackedAdam7KeepsOddWidthRows) {
+    for (unsigned depth : { 1u, 2u, 4u }) {
+        auto image = test_pixels({ ColorType::Grayscale, depth, 1 }, 515, 11, Interlace::Adam7);
+        expect_roundtrip(image, Filter::Paeth);
+    }
+    auto indexed = test_pixels({ ColorType::Indexed, 4, 1 }, 515, 11, Interlace::Adam7);
+    expect_roundtrip(indexed, Filter::Paeth);
+}
+
+TEST(Png, PackedPaletteChecksOnlyPresentSamples) {
+    for (unsigned depth : { 1u, 2u, 4u, 8u }) {
+        const auto width    = 8 / depth + 1;
+        const auto padding  = sample_byte((1u << (8 - depth)) - 1);
+        const auto make_png = [&](u8 first, u8 tail) {
+            auto                png = bytes("\x89PNG\r\n\x1a\n"_bytes);
+            const array<u8, 13> header {
+                u8(), u8(), u8(),  sample_byte(width), u8(),
+                u8(), u8(), u8(1), sample_byte(depth), u8(3),
+                u8(), u8(), u8(),
+            };
+            append_chunk(png, "IHDR"_bytes, header.as_slice());
+            append_chunk(png, "PLTE"_bytes, "\x12\x34\x56"_bytes);
+            const array<u8, 3> row { u8(), first, tail };
+            auto compressed = licompto::compress<licompto::ZlibEncoder>(row.as_slice()).unwrap();
+            append_chunk(png, "IDAT"_bytes, compressed.as_slice());
+            append_chunk(png, "IEND"_bytes, {});
+            return png;
+        };
+        auto png   = make_png(u8(), padding);
+        auto image = lipng::decode(png.as_slice()).unwrap();
+        EXPECT_EQ(image.pixels[usize(1)], padding);
+        EXPECT_TRUE(lipng::encode(image, { Filter::None }).is_ok());
+
+        const auto invalid     = sample_byte(1u << (8 - depth));
+        const auto bad_tail    = padding | invalid;
+        image.pixels[usize(1)] = bad_tail;
+        auto from_image        = lipng::encode(image, { Filter::None });
+        ASSERT_TRUE(from_image.is_err());
+        EXPECT_TRUE(from_image.unwrap_err().is_InvalidData());
+        for (const auto& bad : { make_png(invalid, padding), make_png(u8(), bad_tail) }) {
+            auto whole = lipng::decode(bad.as_slice());
+            ASSERT_TRUE(whole.is_err());
+            EXPECT_TRUE(whole.unwrap_err().is_InvalidData());
+            auto stream = lipng::StreamDecoder::open(rstd::io::Cursor(bad.as_slice())).unwrap();
+            array<u8, 27> expanded;
+            auto          read =
+                stream.read_row(expanded.as_mut_slice().subslice(usize(), usize(width * 3)));
+            ASSERT_TRUE(read.is_err());
+            EXPECT_TRUE(read.unwrap_err().is_InvalidData());
+        }
+    }
+}
+
 TEST(Png, OpenReusesParsedStateAcrossSplitIdat) {
     auto                 image = test_pixels({ ColorType::Rgba, 16, 4 }, 5, 3, Interlace::Adam7);
     lipng::EncodeOptions options;

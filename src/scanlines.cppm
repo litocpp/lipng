@@ -99,24 +99,86 @@ auto channels(ColorType type, unsigned depth) -> unsigned {
     return 0;
 }
 
+template<unsigned Depth>
+void transfer_packed_columns(slice<u8>     source,
+                             mut_ref<u8[]> dest,
+                             size_t        count,
+                             size_t        source_x,
+                             size_t        dest_x,
+                             unsigned      source_step,
+                             unsigned      dest_step,
+                             bool          gather) {
+    constexpr unsigned samples_per_byte = 8 / Depth;
+    constexpr unsigned sample_mask      = (1u << Depth) - 1;
+    // The pass extent and row sizes bound both packed pixel indices.
+    [[unsafe]] {
+        const auto* input  = reinterpret_cast<const unsigned char*>(source.as_raw_ptr());
+        auto*       output = reinterpret_cast<unsigned char*>(dest.as_raw_ptr());
+        if (gather) __builtin_memset(output, 0, dest.len().to_primitive());
+        for (size_t i = 0; i < count; ++i, source_x += source_step, dest_x += dest_step) {
+            const auto source_shift = (samples_per_byte - 1 - source_x % samples_per_byte) * Depth;
+            const auto dest_shift   = (samples_per_byte - 1 - dest_x % samples_per_byte) * Depth;
+            const auto sample = (input[source_x / samples_per_byte] >> source_shift) & sample_mask;
+            auto&      byte   = output[dest_x / samples_per_byte];
+            byte              = static_cast<unsigned char>((byte & ~(sample_mask << dest_shift)) |
+                                                           (sample << dest_shift));
+        }
+    }
+}
+
+void transfer_packed4_pairs(slice<u8>     source,
+                            mut_ref<u8[]> dest,
+                            size_t        count,
+                            unsigned      first,
+                            bool          gather) {
+    const auto shift = (1u - first) * 4;
+    const auto pairs = count / 2;
+    // With a two-pixel step each sparse byte contributes one nibble in the same position.
+    [[unsafe]] {
+        const auto* input  = reinterpret_cast<const unsigned char*>(source.as_raw_ptr());
+        auto*       output = reinterpret_cast<unsigned char*>(dest.as_raw_ptr());
+        if (gather) {
+            const auto sample = [shift](unsigned byte) {
+                return (byte >> shift) & 15u;
+            };
+            for (size_t i = 0; i < pairs; ++i)
+                output[i] = static_cast<unsigned char>((sample(input[2 * i]) << 4) |
+                                                       sample(input[2 * i + 1]));
+            if (count % 2 != 0)
+                output[pairs] = static_cast<unsigned char>(sample(input[2 * pairs]) << 4);
+        } else {
+            const auto mask  = 15u << shift;
+            const auto merge = [mask, shift](unsigned byte, unsigned sample) {
+                return static_cast<unsigned char>((byte & ~mask) | ((sample & 15u) << shift));
+            };
+            for (size_t i = 0; i < pairs; ++i) {
+                const auto byte   = input[i];
+                output[2 * i]     = merge(output[2 * i], byte >> 4);
+                output[2 * i + 1] = merge(output[2 * i + 1], byte);
+            }
+            if (count % 2 != 0) output[2 * pairs] = merge(output[2 * pairs], input[pairs] >> 4);
+        }
+    }
+}
+
 void transfer_columns(slice<u8>     source,
                       mut_ref<u8[]> dest,
                       size_t        count,
                       unsigned      bits,
                       const Pass&   pass,
                       bool          gather) {
-    size_t     source_x    = gather ? pass.x : 0;
-    size_t     dest_x      = gather ? 0 : pass.x;
-    const auto source_step = gather ? pass.dx : 1;
-    const auto dest_step   = gather ? 1 : pass.dx;
-    if (bits < 8) {
-        if (gather)
-            for (usize i {}; i < usize(row_bytes_for(count, bits)); ++i) dest[i] = u8();
-        for (size_t i = 0; i < count; ++i, source_x += source_step, dest_x += dest_step) {
-            set_packed_sample(dest, dest_x, bits, packed_sample(source, source_x, bits));
-        }
+    if (bits == 4 && pass.dx == 2) {
+        transfer_packed4_pairs(source, dest, count, pass.x, gather);
         return;
     }
+    const auto source_x    = gather ? pass.x : 0;
+    const auto dest_x      = gather ? 0 : pass.x;
+    const auto source_step = gather ? pass.dx : 1;
+    const auto dest_step   = gather ? 1 : pass.dx;
+    const auto copy_packed = [&]<unsigned depth>() {
+        transfer_packed_columns<depth>(
+            source, dest, count, source_x, dest_x, source_step, dest_step, gather);
+    };
     const auto copy_pixels = [&]<size_t pixel_bytes>() {
         [[unsafe]] {
             const auto* input         = source.as_raw_ptr() + source_x * pixel_bytes;
@@ -128,6 +190,9 @@ void transfer_columns(slice<u8>     source,
         }
     };
     switch (bits) {
+    case 1: copy_packed.template operator()<1>(); break;
+    case 2: copy_packed.template operator()<2>(); break;
+    case 4: copy_packed.template operator()<4>(); break;
     case 8: copy_pixels.template operator()<1>(); break;
     case 16: copy_pixels.template operator()<2>(); break;
     case 24: copy_pixels.template operator()<3>(); break;
