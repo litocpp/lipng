@@ -1,0 +1,19 @@
+[package]
+name = "lipng-bench"
+version = "0.1.0"
+
+[[bench]]
+name = "lipng-bench"
+sources = ["png.cpp"]
+
+[profile.base]
+safety = true
+exceptions = false
+rtti = false
+
+[dependencies]
+lipng = { path = ".." }
+rstd-bench = { version = "0.1.17" }
+
+[external-dependencies.pkg-config.libpng]
+module = "libpng"
