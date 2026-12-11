@@ -2,6 +2,7 @@ module lipng;
 import :chunks;
 import :decode_common;
 import :decoder;
+import :idat_encoder;
 import :scanlines;
 import :wire;
 import licrypto;
@@ -456,38 +457,74 @@ auto Decoder::decode() && -> PngResult<Image> {
     auto size  = layout_.inflated_bytes;
     auto codec = licompto::ZlibDecoder::make({ { u64(size.to_primitive()) } });
     if (codec.is_err()) return Err(Error::Codec(codec.unwrap_err()));
-    auto    decoder = codec.unwrap();
-    Vec<u8> filtered;
-    if (filtered.try_reserve_exact(size).is_err()) return Err(Error::Allocation());
-    filtered.resize(size, u8(0));
-    usize written {};
+    auto  decoder = codec.unwrap();
+    usize chunk {};
+    usize offset {};
     bool  finished = false;
-    for (usize i {}; i < data_.len(); ++i) {
-        const auto& part = data_[i];
-        auto        last = i + usize(1) == data_.len();
-        if (finished) {
-            if (! last && ! part.payload.is_empty())
-                return Err(Error::InvalidData().at(part.offset));
-            continue;
+    auto  inflate  = [&](mut_ref<u8[]> output) -> PngResult<usize> {
+        while (! finished && chunk < data_.len()) {
+            const auto& part  = data_[chunk];
+            const auto  last  = chunk + usize(1) == data_.len();
+            auto        input = part.payload.subslice(offset, part.payload.len() - offset);
+            auto        step  = decoder.process(
+                input, output, last ? licompto::InputEnd::End : licompto::InputEnd::More);
+            if (step.is_err()) return Err(Error::Codec(step.unwrap_err()).at(part.offset));
+            const auto progress = step.unwrap();
+            offset += progress.consumed;
+            switch (progress.status) {
+            case licompto::StreamStatus::StreamEnd:
+                if (! last && offset != part.payload.len())
+                    return Err(Error::InvalidData().at(part.offset + offset));
+                ++chunk;
+                finished = true;
+                break;
+            case licompto::StreamStatus::NeedInput:
+                ++chunk;
+                offset = usize();
+                break;
+            case licompto::StreamStatus::NeedOutput:
+                if (progress.written != usize()) return Ok(progress.written);
+                [[fallthrough]];
+            default: return Err(Error::InvalidData().at(part.offset + offset));
+            }
+            if (progress.written != usize()) return Ok(progress.written);
         }
-        auto out  = filtered.deref_mut().subslice(written, size - written);
-        auto step = decoder.process(
-            part.payload, out, last ? licompto::InputEnd::End : licompto::InputEnd::More);
-        if (step.is_err()) return Err(Error::Codec(step.unwrap_err()).at(part.offset));
-        auto progress = step.unwrap();
-        written += progress.written;
-        switch (progress.status) {
-        case licompto::StreamStatus::StreamEnd:
-            if (! last && progress.consumed != part.payload.len())
-                return Err(Error::InvalidData().at(part.offset + progress.consumed));
-            finished = true;
-            break;
-        case licompto::StreamStatus::NeedInput: break;
-        default: return Err(Error::InvalidData().at(part.offset + progress.consumed));
+        return Ok(usize());
+    };
+    auto read = [&](mut_ref<u8[]> output) -> PngResult<empty> {
+        while (! output.is_empty()) {
+            auto step = inflate(output);
+            if (step.is_err()) return Err(step.unwrap_err());
+            const auto written = step.unwrap();
+            if (written == usize()) return Err(Error::InvalidData());
+            output = output.subslice(written, output.len() - written);
         }
-    }
-    if (! finished || written != size) return Err(Error::InvalidData());
-    auto unpacked = unpack_scanlines(image_.header, layout_, filtered.as_slice());
+        return Ok(empty {});
+    };
+    auto finish = [&](usize) -> PngResult<empty> {
+        auto extra = inflate({});
+        if (extra.is_err()) return Err(extra.unwrap_err());
+        if (! finished || extra.unwrap() != usize()) return Err(Error::InvalidData());
+        for (; chunk + usize(1) < data_.len(); ++chunk) {
+            const auto& part = data_[chunk];
+            if (! part.payload.is_empty()) return Err(Error::InvalidData().at(part.offset));
+        }
+        return Ok(empty {});
+    };
+    auto allocate = [](PngBuffer<u8>& buffer, usize bytes) -> PngResult<empty> {
+        if (! size_buffer(buffer, bytes)) return Err(Error::Allocation());
+        return Ok(empty {});
+    };
+    auto unpacked = decode_scanlines(
+        image_.header,
+        layout_,
+        {},
+        allocate,
+        [] {
+            return usize::MAX;
+        },
+        read,
+        finish);
     if (unpacked.is_err()) return Err(unpacked.unwrap_err());
     image_.pixels = unpacked.unwrap();
     auto indices  = validate_indices(image_, layout_);
@@ -525,27 +562,20 @@ auto encode(const Image& image, EncodeOptions options) -> PngResult<Vec<u8>> {
     auto before_data = write_ancillary(writer, image, ChunkLocation::BeforeData);
     if (before_data.is_err()) return Err(before_data.unwrap_err());
 
-    auto filtered = pack_scanlines(image, layout, options.filter);
-    if (filtered.is_err()) return Err(filtered.unwrap_err());
-    auto rows       = filtered.unwrap();
-    auto compressed = licompto::compress<licompto::ZlibEncoder>(
-        rows.as_slice(),
-        { .compression      = options.compression,
-          .max_output_bytes = u64(options.max_output_bytes.to_primitive()) });
-    if (compressed.is_err()) {
-        auto cause = compressed.unwrap_err();
-        if (cause.is_LimitExceeded()) return Err(Error::LimitExceeded());
-        return Err(Error::Codec(rstd::move(cause)));
-    }
-    auto data  = compressed.unwrap();
-    auto limit = usize(options.idat_chunk_bytes.to_primitive());
-    for (usize position {}; position < data.len();) {
-        auto remaining = data.len() - position;
-        auto length    = remaining < limit ? remaining : limit;
-        auto written   = writer.chunk(tag("IDAT"), subspan(data.as_slice(), position, length));
-        if (written.is_err()) return Err(written.unwrap_err());
-        position += length;
-    }
+    if (static_cast<unsigned>(options.filter) > static_cast<unsigned>(Filter::Adaptive))
+        return Err(Error::InvalidData());
+    const auto limit = usize(options.idat_chunk_bytes.to_primitive());
+    auto       made  = IdatEncoder::make(options, limit, rstd::min(limit, usize(16384)));
+    if (made.is_err()) return Err(made.unwrap_err());
+    auto idat = made.unwrap();
+    auto emit = [&](slice<u8> payload) {
+        return writer.chunk(tag("IDAT"), payload);
+    };
+    auto written = pack_scanlines(image, layout, options.filter, [&](slice<u8> row, bool last) {
+        return idat.push(
+            row, last ? licompto::EncodeAction::Finish : licompto::EncodeAction::Continue, emit);
+    });
+    if (written.is_err()) return Err(written.unwrap_err());
     auto after_data = write_ancillary(writer, image, ChunkLocation::AfterData);
     if (after_data.is_err()) return Err(after_data.unwrap_err());
     auto ended = writer.chunk(tag("IEND"), {});

@@ -376,22 +376,23 @@ struct StreamDecoderState {
     }
 
     auto decode_all(bool retain) -> PngResult<empty> {
-        PngBuffer<u8> filtered(working.clone());
-        auto          allocated = allocate(filtered, layout.inflated_bytes);
-        if (allocated.is_err()) return allocated;
-        auto charged = charge(layout.pixel_bytes);
-        if (charged.is_err()) return charged;
-        if (image.header.interlace == Interlace::Adam7) {
-            for (unsigned i = 0; i < 2; ++i) {
-                charged = charge(layout.row_bytes);
-                if (charged.is_err()) return charged;
-            }
-        }
-        auto read = inflate_exact(filtered.deref_mut());
-        if (read.is_err()) return read;
-        auto finished = finish_container(retain);
-        if (finished.is_err()) return finished;
-        auto unpacked = unpack_scanlines(image.header, layout, filtered.as_slice(), working);
+        auto unpacked = decode_scanlines(
+            image.header,
+            layout,
+            working,
+            [&](PngBuffer<u8>& buffer, usize size) {
+                return allocate(buffer, size);
+            },
+            [&] {
+                return working_left;
+            },
+            [&](mut_ref<u8[]> output) {
+                return inflate_exact(output);
+            },
+            [&](usize released) {
+                working_left += released;
+                return finish_container(retain);
+            });
         if (unpacked.is_err()) return Err(unpacked.unwrap_err());
         image.pixels = unpacked.unwrap();
         return validate_indices(image, layout);

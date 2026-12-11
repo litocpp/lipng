@@ -139,21 +139,131 @@ auto paeth(int left, int up, int top_left) -> unsigned {
     return up_distance <= top_left_distance ? up : top_left;
 }
 
-auto predict(Filter filter, slice<u8> current, slice<u8> previous, usize i, usize pixel_bytes)
-    -> unsigned {
-    const auto left = i < pixel_bytes ? 0 : unsigned(current[i - pixel_bytes].to_primitive());
-    const auto up   = previous.is_empty() ? 0 : unsigned(previous[i].to_primitive());
-    switch (filter) {
-    case Filter::Sub: return left;
-    case Filter::Up: return up;
-    case Filter::Average: return (left + up) / 2;
-    case Filter::Paeth: {
-        const auto top_left = ! previous.is_empty() && i >= pixel_bytes
-                                  ? unsigned(previous[i - pixel_bytes].to_primitive())
-                                  : 0;
-        return paeth(left, up, top_left);
+template<size_t channels>
+void reconstruct_paeth(slice<u8> input, slice<u8> previous, mut_ref<u8[]> output) {
+    using Bytes     = rstd::simd::Simd<u8, 4>;
+    using Samples   = rstd::simd::Simd<i16, 4>;
+    const auto load = [](const auto* source) {
+        array<u8, 4> bytes {};
+        [[unsafe]] { __builtin_memcpy(bytes.as_mut_slice().as_raw_ptr(), source, channels); }
+        return Bytes::from_array(bytes);
+    };
+    Samples left, top_left;
+    [[unsafe]] {
+        const auto* source = input.as_raw_ptr();
+        const auto* above  = previous.as_raw_ptr();
+        auto*       dest   = output.as_raw_ptr();
+        const auto  width  = input.len().to_primitive();
+        for (size_t offset = 0; offset < width; offset += channels) {
+            const auto up        = load(above + offset).template cast<i16>();
+            const auto from_left = up - top_left;
+            const auto from_up   = left - top_left;
+            const auto a         = from_left.wrapping_abs();
+            const auto b         = from_up.wrapping_abs();
+            const auto c         = (from_left + from_up).wrapping_abs();
+            const auto nearest =
+                (a.simd_le(b) & a.simd_le(c)).select(left, b.simd_le(c).select(up, top_left));
+            const auto reconstructed = load(source + offset) + nearest.template cast<u8>();
+            left                     = reconstructed.template cast<i16>();
+            top_left                 = up;
+            auto bytes               = reconstructed.to_array();
+            __builtin_memcpy(dest + offset, bytes.as_slice().as_raw_ptr(), channels);
+        }
     }
-    default: return 0;
+}
+
+template<Filter filter, bool has_above, bool reconstruct, bool score>
+auto transform_row(slice<u8>     input,
+                   slice<u8>     previous,
+                   mut_ref<u8[]> output,
+                   usize         pixel_bytes,
+                   uint64_t      limit) -> uint64_t {
+    const auto width  = input.len().to_primitive();
+    const auto stride = pixel_bytes.to_primitive();
+    uint64_t   total  = 0;
+    [[unsafe]] {
+        const auto* source      = reinterpret_cast<const unsigned char*>(input.as_raw_ptr());
+        const auto* above       = reinterpret_cast<const unsigned char*>(previous.as_raw_ptr());
+        auto*       destination = reinterpret_cast<unsigned char*>(output.as_raw_ptr());
+        const auto* current     = reconstruct ? destination : source;
+        const auto  store       = [&](size_t i, unsigned predicted) {
+            [[unsafe]] {
+                const auto value = static_cast<unsigned char>(reconstruct ? source[i] + predicted
+                                                                          : source[i] - predicted);
+                destination[i]   = value;
+                if constexpr (score) total += value <= 128 ? value : 256u - value;
+            }
+        };
+        size_t i = 0;
+        if constexpr (filter == Filter::Average || filter == Filter::Paeth ||
+                      filter == Filter::Sub) {
+            for (; i < stride && i < width; ++i) {
+                unsigned predicted = 0;
+                if constexpr (has_above && filter == Filter::Average) predicted = above[i] / 2;
+                if constexpr (has_above && filter == Filter::Paeth) predicted = above[i];
+                store(i, predicted);
+            }
+        }
+        for (; i < width; ++i) {
+            unsigned predicted = 0;
+            if constexpr (filter == Filter::Sub) predicted = current[i - stride];
+            if constexpr (filter == Filter::Up && has_above) predicted = above[i];
+            if constexpr (filter == Filter::Average)
+                predicted = (current[i - stride] + (has_above ? above[i] : 0u)) / 2;
+            if constexpr (filter == Filter::Paeth)
+                predicted = paeth(current[i - stride], above[i], above[i - stride]);
+            store(i, predicted);
+            if constexpr (score) {
+                if (total >= limit) break;
+            }
+        }
+    }
+    return total;
+}
+
+template<bool reconstruct, bool score = false>
+auto apply_filter(Filter        filter,
+                  slice<u8>     input,
+                  slice<u8>     previous,
+                  mut_ref<u8[]> output,
+                  usize         pixel_bytes,
+                  uint64_t      limit = 0) -> uint64_t {
+    if (previous.is_empty()) {
+        if (filter == Filter::Up) filter = Filter::None;
+        if (filter == Filter::Paeth) filter = Filter::Sub;
+    }
+    switch (filter) {
+    case Filter::Sub:
+        return transform_row<Filter::Sub, false, reconstruct, score>(
+            input, previous, output, pixel_bytes, limit);
+    case Filter::Up:
+        return transform_row<Filter::Up, true, reconstruct, score>(
+            input, previous, output, pixel_bytes, limit);
+    case Filter::Average:
+        if (previous.is_empty())
+            return transform_row<Filter::Average, false, reconstruct, score>(
+                input, previous, output, pixel_bytes, limit);
+        return transform_row<Filter::Average, true, reconstruct, score>(
+            input, previous, output, pixel_bytes, limit);
+    case Filter::Paeth:
+        if constexpr (reconstruct) {
+            if (pixel_bytes == usize(3)) {
+                reconstruct_paeth<3>(input, previous, output);
+                return 0;
+            }
+            if (pixel_bytes == usize(4)) {
+                reconstruct_paeth<4>(input, previous, output);
+                return 0;
+            }
+        }
+        return transform_row<Filter::Paeth, true, reconstruct, score>(
+            input, previous, output, pixel_bytes, limit);
+    default:
+        if constexpr (score)
+            return transform_row<Filter::None, false, reconstruct, true>(
+                input, previous, output, pixel_bytes, limit);
+        if (input.as_raw_ptr() != output.as_raw_ptr()) rstd::slice_::copy_from_slice(output, input);
+        return 0;
     }
 }
 
@@ -164,28 +274,8 @@ void filter_row(Filter        filter,
                 slice<u8>     previous,
                 mut_ref<u8[]> dest,
                 usize         pixel_bytes) {
-    if (filter == Filter::None) {
-        rstd::slice_::copy_from_slice(dest, current);
-        return;
-    }
-    for (usize i {}; i < current.len(); ++i) {
-        const auto residual = unsigned(current[i].to_primitive()) -
-                              predict(filter, current, previous, i, pixel_bytes);
-        dest[i]             = u8(residual & 255);
-    }
+    apply_filter<false>(filter, current, previous, dest, pixel_bytes);
 }
-
-namespace
-{
-auto score(slice<u8> residuals) -> uint64_t {
-    uint64_t total = 0;
-    for (const auto byte : residuals) {
-        const auto value = unsigned(byte.to_primitive());
-        total += value <= 128 ? value : 256 - value;
-    }
-    return total;
-}
-} // namespace
 
 auto filter_adaptive(slice<u8>     current,
                      slice<u8>     previous,
@@ -193,18 +283,23 @@ auto filter_adaptive(slice<u8>     current,
                      mut_ref<u8[]> trial,
                      usize         pixel_bytes) -> Filter {
     auto best = Filter::None;
-    filter_row(best, current, previous, dest, pixel_bytes);
-    auto             best_score = score(dest.as_ref());
-    constexpr Filter choices[]  = { Filter::Sub, Filter::Up, Filter::Average, Filter::Paeth };
+    auto best_score =
+        apply_filter<false, true>(best, current, previous, dest, pixel_bytes, ~uint64_t(0));
+    auto             best_row      = dest;
+    auto             candidate_row = trial;
+    constexpr Filter choices[]     = { Filter::Sub, Filter::Up, Filter::Average, Filter::Paeth };
     for (auto candidate : choices) {
-        filter_row(candidate, current, previous, trial, pixel_bytes);
-        const auto trial_score = score(trial.as_ref());
+        if (best_score == 0) break;
+        const auto trial_score = apply_filter<false, true>(
+            candidate, current, previous, candidate_row, pixel_bytes, best_score);
         if (trial_score < best_score) {
             best       = candidate;
             best_score = trial_score;
-            rstd::slice_::copy_from_slice(dest, trial.as_ref());
+            rstd::swap(best_row, candidate_row);
         }
     }
+    if (best_row.as_raw_ptr() != dest.as_raw_ptr())
+        rstd::slice_::copy_from_slice(dest, best_row.as_ref());
     return best;
 }
 
@@ -221,15 +316,7 @@ auto unfilter_row(Filter        filter,
                   usize         pixel_bytes) -> PngResult<empty> {
     if (static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Paeth))
         return Err(Error::InvalidData());
-    if (filter == Filter::None) {
-        if (input.as_raw_ptr() != output.as_raw_ptr()) rstd::slice_::copy_from_slice(output, input);
-    } else {
-        for (usize i {}; i < input.len(); ++i) {
-            const auto value = unsigned(input[i].to_primitive());
-            output[i] =
-                u8((value + predict(filter, output.as_ref(), previous, i, pixel_bytes)) & 255);
-        }
-    }
+    apply_filter<true>(filter, input, previous, output, pixel_bytes);
     return Ok(empty {});
 }
 
@@ -259,14 +346,12 @@ auto make_layout(const Header& header, usize maximum) -> PngResult<Layout> {
         Layout { usize(row_bytes), usize(row_bytes * height), usize(inflated_bytes), pixel_bits });
 }
 
-auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> PngResult<Vec<u8>> {
-    if (image.pixels.len() != layout.pixel_bytes ||
-        static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Adaptive))
-        return Err(Error::InvalidData());
+auto pack_scanlines(const Image& image, const Layout& layout, Filter filter, auto&& write)
+    -> PngResult<empty> {
     Vec<u8>           output;
     Vec<u8>           trial;
     array<Vec<u8>, 2> rows;
-    if (! size_buffer(output, layout.inflated_bytes) ||
+    if (! size_buffer(output, layout.row_bytes + usize(1)) ||
         (filter == Filter::Adaptive && ! size_buffer(trial, layout.row_bytes)) ||
         (image.header.interlace == Interlace::Adam7 &&
          (! size_buffer(rows[usize()], layout.row_bytes) ||
@@ -281,7 +366,7 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
         auto       encoded     = output.deref_mut();
         const auto pixels      = image.pixels.as_slice();
         auto       scratch     = trial.deref_mut();
-        usize      next {};
+        usize      remaining   = layout.inflated_bytes;
 
         for (const auto& pass : passes(image.header.interlace)) {
             const auto columns = pass_extent(width, pass.x, pass.dx);
@@ -296,69 +381,106 @@ auto pack_scanlines(const Image& image, const Layout& layout, Filter filter) -> 
                     transfer_columns(current, gathered, columns, layout.bits_per_pixel, pass, true);
                     current = gathered.as_ref();
                 }
-                auto payload  = encoded.subslice(next + usize(1), length);
+                auto payload  = encoded.subslice(usize(1), length);
                 auto selected = filter;
                 if (selected == Filter::Adaptive)
                     selected = filter_adaptive(
                         current, previous, payload, scratch.subslice(usize(), length), pixel_bytes);
                 else
                     filter_row(selected, current, previous, payload, pixel_bytes);
-                encoded[next] = u8(static_cast<unsigned>(selected));
-                next += length + usize(1);
+                encoded[usize()]     = u8(static_cast<unsigned>(selected));
+                const auto row_bytes = length + usize(1);
+                remaining -= row_bytes;
+                auto sent =
+                    write(encoded.as_ref().subslice(usize(), row_bytes), remaining == usize());
+                if (sent.is_err()) return sent;
                 previous = current;
                 slot     = usize(1) - slot;
             }
         }
     }
-    return Ok(rstd::move(output));
+    return Ok(empty {});
 }
 
-auto unpack_scanlines(const Header&          header,
+auto decode_scanlines(const Header&          header,
                       const Layout&          layout,
-                      slice<u8>              filtered,
-                      const SharedAllocator& working = {}) -> PngResult<PngBuffer<u8>> {
-    if (filtered.len() != layout.inflated_bytes) return Err(Error::InvalidData());
-    PngBuffer<u8>           output(working.clone());
-    array<PngBuffer<u8>, 2> rows { PngBuffer<u8>(working.clone()), PngBuffer<u8>(working.clone()) };
-    if (! size_buffer(output, layout.pixel_bytes) ||
-        (header.interlace == Interlace::Adam7 && (! size_buffer(rows[usize()], layout.row_bytes) ||
-                                                  ! size_buffer(rows[usize(1)], layout.row_bytes))))
-        return Err(Error::Allocation());
+                      const SharedAllocator& working,
+                      auto                   allocate,
+                      auto                   remaining_budget,
+                      auto                   read,
+                      auto                   finish) -> PngResult<PngBuffer<u8>> {
+    PngBuffer<u8> output(working.clone());
+    auto          allocated = allocate(output, layout.pixel_bytes);
+    if (allocated.is_err()) return Err(allocated.unwrap_err());
 
+    const auto    before_scratch = remaining_budget();
+    Option<Error> row_error;
     {
+        array<PngBuffer<u8>, 2> rows { PngBuffer<u8>(working.clone()),
+                                       PngBuffer<u8>(working.clone()) };
+        if (header.interlace == Interlace::Adam7) {
+            for (auto& row : rows) {
+                allocated = allocate(row, layout.row_bytes);
+                if (allocated.is_err()) return Err(allocated.unwrap_err());
+            }
+        }
+        const auto one_row = layout.row_bytes + usize(1);
+        const auto target = rstd::min(layout.inflated_bytes, rstd::cmp::max(one_row, usize(65536)));
+        const auto buffer_size = rstd::cmp::max(one_row, rstd::min(target, remaining_budget()));
+        PngBuffer<u8> filtered(working.clone());
+        allocated = allocate(filtered, buffer_size);
+        if (allocated.is_err()) return Err(allocated.unwrap_err());
+
         const auto width       = header.width.to_primitive();
         const auto height      = header.height.to_primitive();
         const auto stride      = layout.row_bytes;
         const auto pixel_bytes = usize((layout.bits_per_pixel + 7) / 8);
         auto       pixels      = output.deref_mut();
-        usize      next {};
 
         for (const auto& pass : passes(header.interlace)) {
             const auto columns = pass_extent(width, pass.x, pass.dx);
             if (! columns) continue;
-            const auto length = usize(row_bytes_for(columns, layout.bits_per_pixel));
+            const auto length     = usize(row_bytes_for(columns, layout.bits_per_pixel));
+            const auto packet     = length + usize(1);
+            const auto batch_rows = (buffer_size / packet).to_primitive();
             slice<u8>  previous;
             usize      slot {};
-            for (size_t y = pass.y; y < height; y += pass.dy) {
-                const auto filter = static_cast<Filter>(filtered[next].to_primitive());
-                auto       dest   = pixels.subslice(usize(y) * stride, stride);
-                auto       current =
-                    pass.dx == 1 ? dest : rows[slot].deref_mut().subslice(usize(), length);
-                auto unfiltered = unfilter_row(filter,
-                                               filtered.subslice(next + usize(1), length),
-                                               current,
-                                               previous,
-                                               pixel_bytes);
-                if (unfiltered.is_err()) return Err(unfiltered.unwrap_err());
-                if (pass.dx != 1)
-                    transfer_columns(
-                        current.as_ref(), dest, columns, layout.bits_per_pixel, pass, false);
-                next += length + usize(1);
-                previous = current.as_ref();
-                slot     = usize(1) - slot;
+            const auto pass_rows = pass_extent(height, pass.y, pass.dy);
+            size_t     y         = pass.y;
+            for (size_t done = 0; done < pass_rows;) {
+                const auto count  = rstd::min(batch_rows, pass_rows - done);
+                auto       block  = filtered.deref_mut().subslice(usize(), packet * usize(count));
+                auto       loaded = read(block);
+                if (loaded.is_err()) return Err(loaded.unwrap_err());
+                done += count;
+                if (row_error.is_some()) continue;
+                for (usize offset {}; offset < block.len(); offset += packet, y += pass.dy) {
+                    const auto filter = static_cast<Filter>(block[offset].get().to_primitive());
+                    auto       dest   = pixels.subslice(usize(y) * stride, stride);
+                    auto       current =
+                        pass.dx == 1 ? dest : rows[slot].deref_mut().subslice(usize(), length);
+                    auto unfiltered =
+                        unfilter_row(filter,
+                                     block.as_ref().subslice(offset + usize(1), length),
+                                     current,
+                                     previous,
+                                     pixel_bytes);
+                    if (unfiltered.is_err()) {
+                        row_error = Some(unfiltered.unwrap_err());
+                        break;
+                    }
+                    if (pass.dx != 1)
+                        transfer_columns(
+                            current.as_ref(), dest, columns, layout.bits_per_pixel, pass, false);
+                    previous = current.as_ref();
+                    slot     = usize(1) - slot;
+                }
             }
         }
     }
+    auto completed = finish(before_scratch - remaining_budget());
+    if (completed.is_err()) return Err(completed.unwrap_err());
+    if (row_error.is_some()) return Err(row_error.unwrap());
     return Ok(rstd::move(output));
 }
 } // namespace lipng

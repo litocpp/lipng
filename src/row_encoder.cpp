@@ -1,5 +1,6 @@
 module lipng;
 import :chunks;
+import :idat_encoder;
 import :row_encoder;
 import :scanlines;
 import :wire;
@@ -42,13 +43,13 @@ auto direct_header(u32 width, u32 height, licolor::PixelFormat format) -> PngRes
 
 struct RowEncoderState {
     mut_ref<dyn<rstd::io::Write>> sink;
-    licompto::ZlibEncoder         codec;
+    IdatEncoder                   idat;
     EncodeOptions                 options;
     Layout                        layout;
     u32                           height;
     u32                           rows {};
-    Vec<u8>                       previous, filtered, trial, compressed;
-    usize                         pending {}, written {};
+    Vec<u8>                       previous, filtered, trial;
+    usize                         written {};
     bool                          failed = false, finished = false;
 
     auto send(slice<u8> bytes) -> PngResult<empty> {
@@ -75,42 +76,13 @@ struct RowEncoderState {
         return send(frame.checksum.as_slice());
     }
 
-    auto emit() -> PngResult<empty> {
-        if (pending == usize()) return Ok(empty {});
-        auto payload = compressed.as_slice().subslice(usize(), pending);
-        auto result  = chunk(tag("IDAT"), payload);
-        if (result.is_ok()) pending = usize();
-        return result;
-    }
-
     auto push(slice<u8> input, licompto::EncodeAction action) -> PngResult<empty> {
-        for (;;) {
-            auto output = compressed.deref_mut().subslice(pending, compressed.len() - pending);
-            auto result = codec.process(input, output, action);
-            if (result.is_err()) {
-                failed     = true;
-                auto error = result.unwrap_err();
-                if (error.is_LimitExceeded()) return Err(Error::LimitExceeded().at(written));
-                return Err(Error::Codec(rstd::move(error)).at(written));
-            }
-            const auto progress = result.unwrap();
-            pending += progress.written;
-            if (pending == compressed.len() ||
-                progress.status == licompto::StreamStatus::StreamEnd) {
-                auto sent = emit();
-                if (sent.is_err()) return sent;
-            }
-            if (progress.status == licompto::StreamStatus::StreamEnd) return Ok(empty {});
-            if (progress.consumed != usize())
-                input = input.subslice(progress.consumed, input.len() - progress.consumed);
-            if (action == licompto::EncodeAction::Continue && input.is_empty() &&
-                progress.status != licompto::StreamStatus::NeedOutput)
-                return Ok(empty {});
-            if (progress.consumed == usize() && progress.written == usize()) {
-                failed = true;
-                return Err(Error::InvalidState().at(written));
-            }
-        }
+        auto result = idat.push(input, action, [this](slice<u8> payload) {
+            return chunk(tag("IDAT"), payload);
+        });
+        if (result.is_ok() || failed) return result;
+        failed = true;
+        return Err(rstd::move(result.unwrap_err()).at(written));
     }
 };
 
@@ -155,16 +127,13 @@ auto RowEncoder::open(mut_ref<dyn<rstd::io::Write>> sink,
         rstd::min(compressed_size, max_working_bytes - rows_total.unwrap() - usize(1));
     if (options.max_output_bytes < usize(33)) return Err(Error::LimitExceeded());
 
-    auto codec = licompto::ZlibEncoder::make(
-        { .compression      = options.compression,
-          .max_output_bytes = u64(options.max_output_bytes.to_primitive()) });
-    if (codec.is_err()) return Err(Error::Codec(codec.unwrap_err()));
+    auto idat = IdatEncoder::make(options, compressed_size, compressed_size);
+    if (idat.is_err()) return Err(idat.unwrap_err());
     auto owned = Box<RowEncoderState>::try_make(
-        RowEncoderState { sink, codec.unwrap(), options, layout, height });
+        RowEncoderState { sink, idat.unwrap(), options, layout, height });
     if (owned.is_err()) return Err(Error::Allocation());
     auto state = owned.unwrap();
     if (! size_buffer(state->filtered, layout.row_bytes + usize(1)) ||
-        ! size_buffer(state->compressed, compressed_size) ||
         (options.filter != Filter::None && ! size_buffer(state->previous, layout.row_bytes)) ||
         (options.filter == Filter::Adaptive && ! size_buffer(state->trial, layout.row_bytes)))
         return Err(Error::Allocation());

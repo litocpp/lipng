@@ -249,6 +249,55 @@ TEST(Png, ReadAndWriteLimits) {
     EXPECT_TRUE(output.unwrap_err().is_LimitExceeded());
 }
 
+TEST(Png, WholeImagePreservesLargeIdatAndExactDeflateBoundary) {
+    const auto image = test_pixels({ ColorType::Grayscale, 8, 1 }, 255, 384, Interlace::None);
+    const auto limit = usize(80000);
+    lipng::EncodeOptions options { .filter           = Filter::None,
+                                   .compression      = licompto::Compression::None,
+                                   .idat_chunk_bytes = u32(limit.to_primitive()) };
+    const auto           png = lipng::encode(image, options).unwrap();
+
+    Vec<u8> filtered;
+    for (usize y {}; y < usize(384); ++y) {
+        filtered.push(u8());
+        filtered.extend_from_slice(image.pixels.as_slice().subslice(y * usize(255), usize(255)));
+    }
+    const auto compressed = licompto::compress<licompto::ZlibEncoder>(
+                                filtered.as_slice(), { .compression = options.compression })
+                                .unwrap();
+    const auto data       = png.as_slice();
+    const auto first      = usize(33);
+    const auto second     = first + limit + usize(12);
+    const auto tail       = compressed.len() - limit;
+    EXPECT_EQ(data.subslice(first, usize(8)), "\x00\x01\x38\x80IDAT"_bytes);
+    EXPECT_EQ(data.subslice(first + usize(8), limit),
+              compressed.as_slice().subslice(usize(), limit));
+    EXPECT_EQ(data.subslice(second + usize(4), usize(4)), "IDAT"_bytes);
+    EXPECT_EQ(data.subslice(second + usize(8), tail), compressed.as_slice().subslice(limit, tail));
+    EXPECT_EQ(lipng::decode(data).unwrap().pixels.as_slice(), image.pixels.as_slice());
+}
+
+TEST(Png, RowEncoderEmitsWithinWorkingBudget) {
+    auto cursor = rstd::io::Cursor(Vec<u8>());
+    {
+        auto                 sink = dyn<rstd::io::Write>::from_ref(cursor);
+        lipng::EncodeOptions options { .filter = Filter::None };
+        auto                 rejected = lipng::RowEncoder::open(
+            sink, u32(2), u32(1), licolor::PixelFormat::Gray8, options, usize(3));
+        ASSERT_TRUE(rejected.is_err());
+        EXPECT_TRUE(rejected.unwrap_err().is_LimitExceeded());
+        auto encoder = lipng::RowEncoder::open(
+                           sink, u32(2), u32(1), licolor::PixelFormat::Gray8, options, usize(4))
+                           .unwrap();
+        ASSERT_TRUE(encoder.write_row("\x11\x22"_bytes).is_ok());
+        ASSERT_TRUE(encoder.finish().is_ok());
+        ASSERT_TRUE(encoder.finish().is_ok());
+    }
+    const auto bytes = cursor.get_ref().as_slice();
+    EXPECT_EQ(bytes.subslice(usize(33), usize(8)), "\x00\x00\x00\x01IDAT"_bytes);
+    EXPECT_EQ(lipng::decode(bytes).unwrap().pixels.as_slice(), "\x11\x22"_bytes);
+}
+
 TEST(Png, TransparencyAndAncillaryPlacement) {
     auto image = test_pixels({ ColorType::Rgb, 16, 3 }, 2, 3, Interlace::None);
     image.transparent_color =
@@ -1015,4 +1064,23 @@ TEST(Png, StreamAdam7ContinuesIntoNativeDecode) {
     EXPECT_EQ(native.ancillary[usize(0)].data.as_slice(), "A\0before"_bytes);
     EXPECT_EQ(native.ancillary[usize(1)].data.as_slice(), "B\0after"_bytes);
     EXPECT_EQ(read, encoded.len());
+}
+
+TEST(Png, StreamNativeDecodeUsesBoundedFilterStorage) {
+    for (const auto interlace : { Interlace::None, Interlace::Adam7 }) {
+        auto image = test_pixels({ ColorType::Grayscale, 8, 1 }, 256, 192, interlace);
+        image.ancillary.push(
+            { chunk_type("tEXt"_bytes), image_bytes("A\0after"_bytes), ChunkLocation::AfterData });
+        auto encoded = lipng::encode(image, { .filter = Filter::Paeth }).unwrap();
+        auto source  = rstd::io::Cursor(encoded.as_slice());
+        auto decoder =
+            lipng::StreamDecoder::open(rstd::move(source), {}, image.pixels.len() + usize(1024))
+                .unwrap();
+        auto decoded = rstd::move(decoder).decode();
+        ASSERT_TRUE(decoded.is_ok());
+        auto native = decoded.unwrap();
+        EXPECT_EQ(native.pixels.as_slice(), image.pixels.as_slice());
+        ASSERT_EQ(native.ancillary.len(), usize(1));
+        EXPECT_EQ(native.ancillary[usize(0)].data.as_slice(), "A\0after"_bytes);
+    }
 }
