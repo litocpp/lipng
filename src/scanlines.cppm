@@ -117,12 +117,23 @@ void transfer_columns(slice<u8>     source,
         }
         return;
     }
-    const auto pixel_bytes = bits / 8;
-    for (size_t i = 0; i < count; ++i, source_x += source_step, dest_x += dest_step) {
-        for (unsigned channel_byte = 0; channel_byte < pixel_bytes; ++channel_byte) {
-            dest[usize(dest_x * pixel_bytes + channel_byte)] =
-                source[usize(source_x * pixel_bytes + channel_byte)];
+    const auto copy_pixels = [&]<size_t pixel_bytes>() {
+        [[unsafe]] {
+            const auto* input         = source.as_raw_ptr() + source_x * pixel_bytes;
+            auto*       output        = dest.as_raw_ptr() + dest_x * pixel_bytes;
+            const auto  input_stride  = source_step * pixel_bytes;
+            const auto  output_stride = dest_step * pixel_bytes;
+            for (size_t i = 0; i < count; ++i)
+                __builtin_memcpy(output + i * output_stride, input + i * input_stride, pixel_bytes);
         }
+    };
+    switch (bits) {
+    case 8: copy_pixels.template operator()<1>(); break;
+    case 16: copy_pixels.template operator()<2>(); break;
+    case 24: copy_pixels.template operator()<3>(); break;
+    case 32: copy_pixels.template operator()<4>(); break;
+    case 48: copy_pixels.template operator()<6>(); break;
+    case 64: copy_pixels.template operator()<8>(); break;
     }
 }
 
