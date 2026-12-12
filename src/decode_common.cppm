@@ -3,6 +3,7 @@ import :types;
 import :scanlines;
 
 using namespace rstd::prelude;
+using namespace rstd::literals;
 
 namespace lipng
 {
@@ -18,6 +19,9 @@ struct ChunkOrder {
     rstd::uint32_t ancillary    = 0;
 };
 
+inline constexpr auto xmp_prefix = "XML:com.adobe.xmp\0\0\0\0\0"_bytes;
+auto collect_chunk(const limediameta::Metadata& metadata, rstd::uint32_t kind, slice<u8> body)
+    -> PngResult<empty>;
 auto chunk_header(slice<u8> prefix, usize offset) -> PngResult<ChunkHeader>;
 auto chunk_name(rstd::uint32_t kind) noexcept -> array<u8, 4>;
 auto read_header(Image& image, ChunkHeader chunk, slice<u8> payload, DecodeLimits limits)

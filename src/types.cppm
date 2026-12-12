@@ -4,6 +4,7 @@ export module lipng:types;
 export import rstd;
 export import licompto;
 export import licolor;
+export import limediameta;
 
 using namespace rstd::prelude;
 
@@ -107,6 +108,12 @@ struct Image {
     // For grayscale only the first component (red) is used.
     Option<TransparentColor> transparent_color;
     PngBuffer<Chunk>         ancillary;
+
+    auto exif(limediameta::Limits limits = {}) const& [[clang::lifetimebound]]
+    -> limediameta::MetaResult<Option<limediameta::Exif>>;
+    auto exif(limediameta::Limits = {})
+        const&& -> limediameta::MetaResult<Option<limediameta::Exif>> = delete;
+    auto set_exif(const limediameta::Exif& exif) -> PngResult<empty>;
 };
 
 struct DecodeLimits {
@@ -117,7 +124,8 @@ struct DecodeLimits {
     // Includes the fixed stream and inflater allocations in the stream working budget.
     bool account_fixed_working_bytes {};
     // By default a PNG ends at IEND, even when the input contains more data.
-    bool require_eof {};
+    bool                  require_eof {};
+    limediameta::Metadata metadata {};
 };
 
 struct EncodeOptions {

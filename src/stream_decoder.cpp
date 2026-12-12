@@ -174,6 +174,8 @@ struct StreamDecoderState {
         } else {
             rstd::slice_::copy_from_slice(metadata.data.deref_mut(), prefetched);
         }
+        auto collected = collect_chunk(limits.metadata, chunk.kind, metadata.data.as_slice());
+        if (collected.is_err()) return Err(rstd::move(collected.unwrap_err()).at(chunk_offset));
         if (image.ancillary.try_reserve(usize(1)).is_err())
             return Err(Error::Allocation().at(chunk_offset));
         image.ancillary.push(rstd::move(metadata));
@@ -211,6 +213,27 @@ struct StreamDecoderState {
         auto accepted = accept();
         if (accepted.is_err()) return Err(accepted.unwrap_err());
         auto location = accepted.unwrap();
+        if (! retain && chunk.kind == tag("iTXt") &&
+            limits.metadata.wants(limediameta::PacketKind::Xmp) && chunk.size >= xmp_prefix.len()) {
+            auto header = compressed.as_mut_slice().subslice(usize(), xmp_prefix.len());
+            auto got    = payload(header);
+            if (got.is_err()) return got;
+            if (header.as_ref() != xmp_prefix) return drain_chunk();
+            auto made = limits.metadata.allocate(chunk_left);
+            if (made.is_err())
+                return Err((made.unwrap_err() == limediameta::Error::Allocation
+                                ? Error::Allocation()
+                                : Error::LimitExceeded())
+                               .at(chunk_offset));
+            auto data = made.unwrap();
+            got       = payload(data.deref_mut());
+            if (got.is_err()) return got;
+            auto checked = check_crc();
+            if (checked.is_err()) return checked;
+            if (limits.metadata.store(limediameta::PacketKind::Xmp, rstd::move(data)).is_err())
+                return Err(Error::LimitExceeded().at(chunk_offset));
+            return Ok(empty {});
+        }
         if (! retain || location.is_none()) return drain_chunk();
         return retain_chunk(location.unwrap());
     }

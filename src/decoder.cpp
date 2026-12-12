@@ -300,6 +300,54 @@ auto validate_image(const Image& image, const Layout& layout) -> PngResult<empty
 }
 } // namespace
 
+auto collect_chunk(const limediameta::Metadata& metadata, uint32_t kind, slice<u8> body)
+    -> PngResult<empty> {
+    using limediameta::PacketKind;
+    PacketKind packet;
+    if (kind == tag("eXIf"))
+        packet = PacketKind::Exif;
+    else if (kind == tag("iTXt") && metadata.wants(PacketKind::Xmp) &&
+             body.len() >= xmp_prefix.len() &&
+             body.subslice(usize(), xmp_prefix.len()) == xmp_prefix) {
+        packet = PacketKind::Xmp;
+        body   = body.subslice(xmp_prefix.len(), body.len() - xmp_prefix.len());
+    } else
+        return Ok(empty {});
+    auto stored = metadata.store(packet, body);
+    if (stored.is_err())
+        return Err(stored.unwrap_err() == limediameta::Error::Allocation ? Error::Allocation()
+                                                                         : Error::LimitExceeded());
+    return Ok(empty {});
+}
+
+auto Image::exif(
+    limediameta::Limits limits) const& -> limediameta::MetaResult<Option<limediameta::Exif>> {
+    for (const auto& chunk : ancillary) {
+        if (read_u32(chunk.type.as_slice(), usize()) != tag("eXIf")) continue;
+        auto parsed =
+            limediameta::Exif::parse(chunk.data.as_slice(), limits, ancillary.allocator().clone());
+        if (parsed.is_err()) return Err(parsed.unwrap_err());
+        return Ok(Some(parsed.unwrap()));
+    }
+    return Ok(Option<limediameta::Exif> {});
+}
+
+auto Image::set_exif(const limediameta::Exif& exif) -> PngResult<empty> {
+    if (exif.bytes().is_empty()) return Err(Error::InvalidData());
+    if (exif.bytes().len() > usize(png_max_chunk_length)) return Err(Error::LimitExceeded());
+    PngBuffer<u8> data(ancillary.allocator().clone());
+    auto          copied = append(data, exif.bytes());
+    if (copied.is_err()) return copied;
+    for (auto& chunk : ancillary) {
+        if (read_u32(chunk.type.as_slice(), usize()) != tag("eXIf")) continue;
+        chunk.data = rstd::move(data);
+        return Ok(empty {});
+    }
+    if (ancillary.try_reserve(usize(1)).is_err()) return Err(Error::Allocation());
+    ancillary.push({ chunk_name(tag("eXIf")), rstd::move(data), ChunkLocation::BeforeData });
+    return Ok(empty {});
+}
+
 auto chunk_header(slice<u8> prefix, usize offset) -> PngResult<ChunkHeader> {
     auto count = read_u32(prefix, usize());
     auto kind  = read_u32(prefix, usize(4));
@@ -488,6 +536,8 @@ auto Decoder::open(slice<u8> input, DecodeLimits limits) -> PngResult<Decoder> {
         }
         auto location = accepted.unwrap();
         if (location.is_some()) {
+            auto collected = collect_chunk(limits.metadata, kind, data);
+            if (collected.is_err()) return Err(rstd::move(collected.unwrap_err()).at(start));
             Chunk chunk { chunk_name(kind), {}, location.unwrap() };
             auto  copied = append(chunk.data, data);
             if (copied.is_err() || image.ancillary.try_reserve(usize(1)).is_err())

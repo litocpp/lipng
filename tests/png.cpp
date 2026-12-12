@@ -1188,3 +1188,44 @@ TEST(Png, StreamNativeDecodeUsesBoundedFilterStorage) {
         EXPECT_EQ(native.ancillary[usize(0)].data.as_slice(), "A\0after"_bytes);
     }
 }
+
+TEST(Png, CollectsExifAndTrailingXmpAndRewritesOrientation) {
+    using limediameta::PacketKind;
+    auto           encoded = one_pixel_png();
+    constexpr auto tiff =
+        "II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"_bytes;
+    append_chunk(encoded, "eXIf"_bytes, tiff);
+    append_chunk(encoded, "IDAT"_bytes, gray_zlib);
+    append_chunk(encoded, "iTXt"_bytes, "Other\0\0\0\0\0unrelated text"_bytes);
+    append_chunk(encoded, "iTXt"_bytes, "XML:com.adobe.xmp\0\0\0\0\0<x/>"_bytes);
+    const auto crc = encoded.len() - 1_usize;
+    append_chunk(encoded, "IEND"_bytes, {});
+    auto metadata = limediameta::Metadata::collect().unwrap();
+    auto stream =
+        lipng::StreamDecoder::open(rstd::io::Cursor(encoded.as_slice()), { .metadata = metadata })
+            .unwrap();
+    EXPECT_EQ(*metadata.bytes(PacketKind::Exif), tiff);
+    EXPECT_TRUE(metadata.bytes(PacketKind::Xmp).is_none());
+    ASSERT_TRUE(stream.finish().is_ok());
+    EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "<x/>"_bytes);
+    auto other = limediameta::Metadata::collect().unwrap();
+    auto image = lipng::decode(encoded.as_slice(), { .metadata = other }).unwrap();
+    EXPECT_EQ(*other.bytes(PacketKind::Xmp), "<x/>"_bytes);
+    auto old    = image.exif().unwrap().unwrap();
+    auto edited = limediameta::Exif::from_bytes(old.with_orientation(2_u16).unwrap()).unwrap();
+    ASSERT_TRUE(image.set_exif(edited).is_ok());
+    auto saved   = lipng::encode(image).unwrap();
+    auto changed = lipng::decode(saved.as_slice()).unwrap();
+    EXPECT_EQ(*changed.exif().unwrap().unwrap().orientation(), 2_u16);
+    EXPECT_EQ(*metadata.exif().unwrap().unwrap().orientation(), 6_u16);
+    EXPECT_EQ(changed.ancillary.len(), 3_usize);
+    EXPECT_EQ(changed.pixels.as_slice(), image.pixels.as_slice());
+
+    encoded[crc] = encoded[crc] ^ 1_u8;
+    auto failed  = limediameta::Metadata::collect().unwrap();
+    auto broken =
+        lipng::StreamDecoder::open(rstd::io::Cursor(encoded.as_slice()), { .metadata = failed })
+            .unwrap();
+    EXPECT_TRUE(broken.finish().unwrap_err().is_ChecksumMismatch());
+    EXPECT_TRUE(failed.bytes(PacketKind::Xmp).is_none());
+}

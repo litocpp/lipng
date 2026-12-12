@@ -19,6 +19,7 @@ exceptions = false
 rtti = false
 
 [dependencies]
+limediameta = { version = "0.1.0", pub = true }
 rstd-std = { version = "0.1.11", pub = true }
 licompto = { version = "0.1.0", pub = true }
 licrypto = { version = "0.2.2" }
