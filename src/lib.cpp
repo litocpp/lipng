@@ -78,7 +78,9 @@ auto optimize(slice<u8> input, OptimizeOptions options) -> PngResult<Vec<u8>> {
     case InterlacePolicy::Adam7: requested = Some(Interlace::Adam7); break;
     default: return Err(Error::InvalidData());
     }
-    auto opened = Decoder::open(input, options.limits);
+    // Re-encoding cannot preserve data outside the PNG stream.
+    options.limits.require_eof = true;
+    auto opened                = Decoder::open(input, options.limits);
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto decoder = opened.unwrap();
     if (decoder.is_animated()) return copy_input(input);

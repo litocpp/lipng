@@ -341,9 +341,11 @@ struct StreamDecoderState {
             auto begun = begin_chunk();
             if (begun.is_err()) return begun;
         }
-        auto end = read_some(probe.as_mut_slice());
-        if (end.is_err()) return Err(end.unwrap_err());
-        if (end.unwrap() != usize()) return Err(Error::InvalidData().at(chunk_offset));
+        if (limits.require_eof) {
+            auto end = read_some(probe.as_mut_slice());
+            if (end.is_err()) return Err(end.unwrap_err());
+            if (end.unwrap() != usize()) return Err(Error::InvalidData().at(chunk_offset));
+        }
         complete = true;
         return Ok(empty {});
     }

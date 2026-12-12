@@ -477,7 +477,8 @@ auto Decoder::open(slice<u8> input, DecodeLimits limits) -> PngResult<Decoder> {
         auto accepted     = accept_chunk(image, order, { kind, data.len() }, data);
         if (accepted.is_err()) return Err(rstd::move(accepted.unwrap_err()).at(start));
         if (kind == tag("IEND")) {
-            if (position != input.len()) return Err(Error::InvalidData().at(start));
+            if (limits.require_eof && position != input.len())
+                return Err(Error::InvalidData().at(start));
             return Ok(rstd::move(decoder));
         }
         if (kind == tag("IDAT")) {

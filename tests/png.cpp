@@ -909,6 +909,57 @@ struct Impl<io::Read, ShortPngInput> : DefaultInImpl<io::Read, ShortPngInput> {
 };
 } // namespace rstd
 
+TEST(Png, DecodeStopsAtIendWithoutReadingTheSuffix) {
+    auto png = one_pixel_png();
+    append_chunk(png, "IDAT"_bytes, gray_zlib);
+    append_chunk(png, "IEND"_bytes, {});
+    const auto size = png.len();
+    png.extend_from_slice("suffix"_bytes);
+
+    auto decoded = lipng::decode(png.as_slice()).unwrap();
+    EXPECT_EQ(decoded.pixels.as_slice(), "z"_bytes);
+
+    usize read {};
+    auto  stream =
+        lipng::StreamDecoder::open(ShortPngInput { png.as_slice(), mut_ref<usize>::from_ref(read) })
+            .unwrap();
+    array<u8, 1> row;
+    ASSERT_TRUE(stream.read_row(row.as_mut_slice()).is_ok());
+    EXPECT_EQ(row.as_slice(), decoded.pixels.as_slice());
+    ASSERT_TRUE(stream.finish().is_ok());
+    EXPECT_TRUE(stream.finish().is_ok());
+    EXPECT_EQ(read, size);
+
+    read = {};
+    auto native =
+        lipng::StreamDecoder::open(ShortPngInput { png.as_slice(), mut_ref<usize>::from_ref(read) })
+            .unwrap();
+    auto image = rstd::move(native).decode().unwrap();
+    EXPECT_EQ(image.pixels.as_slice(), decoded.pixels.as_slice());
+    EXPECT_EQ(read, size);
+}
+
+TEST(Png, RequireEofAndOptimizeRejectDataAfterIend) {
+    auto png = one_pixel_png();
+    append_chunk(png, "IDAT"_bytes, gray_zlib);
+    const auto offset = png.len();
+    append_chunk(png, "IEND"_bytes, {});
+    const lipng::DecodeLimits strict { .require_eof = true };
+    EXPECT_TRUE(lipng::decode(png.as_slice(), strict).is_ok());
+    auto valid = lipng::StreamDecoder::open(rstd::io::Cursor(png.as_slice()), strict).unwrap();
+    EXPECT_TRUE(valid.finish().is_ok());
+
+    png.push(u8(0));
+    auto error = lipng::Decoder::open(png.as_slice(), strict).unwrap_err();
+    EXPECT_TRUE(error.is_InvalidData());
+    EXPECT_EQ(error.offset(), offset);
+    auto stream = lipng::StreamDecoder::open(rstd::io::Cursor(png.as_slice()), strict).unwrap();
+    auto stream_error = stream.finish().unwrap_err();
+    EXPECT_TRUE(stream_error.is_InvalidData());
+    EXPECT_EQ(stream_error.offset(), offset);
+    EXPECT_TRUE(lipng::optimize(png.as_slice()).unwrap_err().is_InvalidData());
+}
+
 TEST(Png, StreamRowsReuseHeaderAndValidateSplitIdat) {
     for (const auto& format : formats) {
         auto                 image = test_pixels(format, 13, 7, Interlace::None);

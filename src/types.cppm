@@ -116,6 +116,8 @@ struct DecodeLimits {
     bool  inspect_animation {};
     // Includes the fixed stream and inflater allocations in the stream working budget.
     bool account_fixed_working_bytes {};
+    // By default a PNG ends at IEND, even when the input contains more data.
+    bool require_eof {};
 };
 
 struct EncodeOptions {

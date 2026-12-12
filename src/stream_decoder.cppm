@@ -34,7 +34,7 @@ public:
     auto operator=(StreamDecoder&& other) noexcept -> StreamDecoder&;
     ~StreamDecoder();
 
-    // Owns one PNG stream, bounded by EOF, and parses through the first IDAT header.
+    // Owns one PNG stream and parses through the first IDAT header.
     // The workspace limit covers dynamic pixel buffers and retained chunk data.
     // Enabling account_fixed_working_bytes also covers the stream and inflater state.
     static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
