@@ -190,7 +190,8 @@ auto validate_indices(const Image& image, const Layout& layout) -> PngResult<emp
     if (image.header.color_type != ColorType::Indexed) return Ok(empty {});
     auto bytes = image.pixels.as_slice();
     for (usize start {}; start < bytes.len(); start += layout.row_bytes) {
-        auto valid = validate_row_indices(image, subspan(bytes, start, layout.row_bytes));
+        auto valid = validate_row_indices(
+            image, subspan(bytes, start, layout.row_bytes), image.header.width.to_primitive());
         if (valid.is_err()) return valid;
     }
     return Ok(empty {});
@@ -476,12 +477,12 @@ auto check_packed_indices(slice<u8> row, rstd::size_t width, usize palette_size)
 }
 } // namespace
 
-auto validate_row_indices(const Image& image, slice<u8> row) -> PngResult<empty> {
+auto validate_row_indices(const Image& image, slice<u8> row, rstd::size_t width)
+    -> PngResult<empty> {
     if (image.header.color_type != ColorType::Indexed) return Ok(empty {});
     auto depth = image.header.bit_depth.to_primitive();
     auto size  = image.palette.len();
     if (size == usize(1u << depth)) return Ok(empty {});
-    const auto width = image.header.width.to_primitive();
     switch (depth) {
     case 1: return check_packed_indices<1>(row, width, size);
     case 2: return check_packed_indices<2>(row, width, size);
@@ -710,8 +711,7 @@ auto expanded_format(const Image& image) noexcept -> licolor::PixelFormat {
     return expanded_format(is_grayscale(color), alpha, depth);
 }
 
-void expand_row(const Image& image, slice<u8> row, mut_ref<u8[]> output) {
-    const auto width = image.header.width.to_primitive();
+void expand_row(const Image& image, slice<u8> row, rstd::size_t width, mut_ref<u8[]> output) {
     const auto depth = unsigned(image.header.bit_depth.to_primitive());
     const auto color = image.header.color_type;
     if (color == ColorType::Indexed) {
@@ -780,7 +780,10 @@ auto to_pixels(const Image& image, usize max_output_bytes, SharedAllocator outpu
         auto       dest  = output.view_mut();
         for (usize y {}; y < usize(image.header.height.to_primitive()); ++y) {
             const auto source = input.subslice(y * layout.row_bytes, layout.row_bytes);
-            expand_row(image, source, dest.bytes.subslice(y * dest.stride, dest.stride));
+            expand_row(image,
+                       source,
+                       image.header.width.to_primitive(),
+                       dest.bytes.subslice(y * dest.stride, dest.stride));
         }
     }
     return Ok(rstd::move(output));

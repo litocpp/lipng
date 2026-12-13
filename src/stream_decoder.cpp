@@ -40,7 +40,8 @@ struct StreamDecoderState {
     array<u8, 8192>                                        compressed;
     usize                                                  input_begin {};
     usize                                                  input_end {};
-    usize                                                  rows_read {};
+    usize                                                  pass_index {};
+    usize                                                  pass_row {};
     PngBuffer<u8>                                          row;
     PngBuffer<u8>                                          previous;
     bool                                                   zlib_done = false;
@@ -373,34 +374,56 @@ struct StreamDecoderState {
         return Ok(empty {});
     }
 
-    auto read_row(mut_ref<u8[]> output) -> PngResult<empty> {
+    auto next_row() -> Option<PassRow> {
+        const auto& header = image.header;
+        const auto  scans  = passes(header.interlace);
+        while (pass_index < scans.len()) {
+            const auto& pass    = scans[pass_index];
+            const auto  columns = pass_extent(header.width.to_primitive(), pass.x, pass.dx);
+            const auto  rows    = pass_extent(header.height.to_primitive(), pass.y, pass.dy);
+            if (columns && pass_row < usize(rows)) {
+                const auto y = pass.y + pass_row.to_primitive() * pass.dy;
+                ++pass_row;
+                return Some(PassRow { u32(pass.x), u32(y), u32(pass.dx), u32(columns) });
+            }
+            ++pass_index;
+            pass_row = usize();
+        }
+        return None();
+    }
+
+    auto read_row(const PassRow& span, mut_ref<u8[]> output) -> PngResult<empty> {
         if (row.is_empty()) {
             auto allocated = allocate(row, layout.row_bytes + usize(1));
             if (allocated.is_err()) return allocated;
             allocated = allocate(previous, layout.row_bytes);
             if (allocated.is_err()) return allocated;
         }
-        auto read = inflate_exact(row.deref_mut());
+        const auto columns = span.count.to_primitive();
+        const auto length  = usize(row_bytes_for(columns, layout.bits_per_pixel));
+        auto       read    = inflate_exact(row.deref_mut().subslice(usize(), length + usize(1)));
         if (read.is_err()) return read;
         const auto byte_filter = row[usize()].get().to_primitive();
-        auto       pixels      = row.deref_mut().subslice(usize(1), layout.row_bytes);
-        const auto last        = rows_read == usize() ? slice<u8> {} : previous.as_slice();
-        auto       unfiltered  = unfilter_row(static_cast<Filter>(byte_filter),
-                                              pixels.as_ref(),
-                                              pixels,
-                                              last,
-                                              usize((layout.bits_per_pixel + 7) / 8));
+        auto       pixels      = row.deref_mut().subslice(usize(1), length);
+        const auto last = pass_row == usize(1) ? slice<u8> {} : prefix(previous.as_slice(), length);
+        auto       unfiltered = unfilter_row(static_cast<Filter>(byte_filter),
+                                             pixels.as_ref(),
+                                             pixels,
+                                             last,
+                                             usize((layout.bits_per_pixel + 7) / 8));
         if (unfiltered.is_err()) return Err(rstd::move(unfiltered.unwrap_err()).at(chunk_offset));
         const auto samples = pixels.as_ref();
-        auto       valid   = validate_row_indices(image, samples);
+        auto       valid   = validate_row_indices(image, samples, columns);
         if (valid.is_err()) return Err(rstd::move(valid.unwrap_err()).at(chunk_offset));
-        if (! output.is_empty()) expand_row(image, samples, output);
-        rstd::slice_::copy_from_slice(previous.deref_mut(), samples);
-        ++rows_read;
+        if (! output.is_empty()) {
+            const auto size = usize(columns) * licolor::pixel_bytes(expanded_format(image));
+            expand_row(image, samples, columns, output.subslice(usize(), size));
+        }
+        rstd::slice_::copy_from_slice(previous.deref_mut().subslice(usize(), length), samples);
         return Ok(empty {});
     }
 
-    auto decode_all(bool retain) -> PngResult<empty> {
+    auto decode_all() -> PngResult<empty> {
         auto unpacked = decode_scanlines(
             image.header,
             layout,
@@ -416,7 +439,7 @@ struct StreamDecoderState {
             },
             [&](usize released) {
                 working_left += released;
-                return finish_container(retain);
+                return finish_container(true);
             });
         if (unpacked.is_err()) return Err(unpacked.unwrap_err());
         image.pixels = unpacked.unwrap();
@@ -467,8 +490,7 @@ auto StreamDecoder::pixel_format() const noexcept -> licolor::PixelFormat {
 }
 
 auto StreamDecoder::reserve_working_bytes(usize bytes) -> PngResult<empty> {
-    if (state_.is_none() || (*state_)->failed || (*state_)->complete ||
-        (*state_)->rows_read != usize())
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete || ! (*state_)->row.is_empty())
         return Err(Error::InvalidState());
     return (*state_)->charge(bytes);
 }
@@ -479,29 +501,37 @@ auto StreamDecoder::read_row(mut_ref<u8[]> output) -> PngResult<empty> {
     if (info().animated) return Err(Error::UnsupportedAnimation());
     if ((*state_)->image.header.interlace != Interlace::None)
         return Err(Error::UnsupportedInterlace());
-    if ((*state_)->rows_read == usize(info().height.to_primitive()))
+    auto read = read_pass_row(output);
+    if (read.is_err()) return Err(read.unwrap_err());
+    if (read.unwrap().is_none()) return Err(Error::InvalidState());
+    return Ok(empty {});
+}
+
+auto StreamDecoder::read_pass_row(mut_ref<u8[]> output) -> PngResult<Option<PassRow>> {
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete)
         return Err(Error::InvalidState());
+    if (info().animated) return Err(Error::UnsupportedAnimation());
     auto length =
         usize(info().width.to_primitive()).checked_mul(licolor::pixel_bytes(pixel_format()));
     if (length.is_none()) return Err(Error::LimitExceeded());
     if (output.len() != length.unwrap()) return Err(Error::InvalidData());
-    auto read = (*state_)->read_row(output);
-    if (read.is_err()) (*state_)->failed = true;
-    return read;
+    auto next = (*state_)->next_row();
+    if (next) {
+        auto read = (*state_)->read_row(*next, output);
+        if (read.is_err()) {
+            (*state_)->failed = true;
+            return Err(read.unwrap_err());
+        }
+    }
+    return Ok(rstd::move(next));
 }
 
 auto StreamDecoder::finish() -> PngResult<empty> {
     if (state_.is_none() || (*state_)->failed) return Err(Error::InvalidState());
     if ((*state_)->complete) return Ok(empty {});
     if (info().animated) return Err(Error::UnsupportedAnimation());
-    if ((*state_)->image.header.interlace != Interlace::None) {
-        auto finished           = (*state_)->decode_all(false);
-        (*state_)->image.pixels = {};
-        if (finished.is_err()) (*state_)->failed = true;
-        return finished;
-    }
-    while ((*state_)->rows_read < usize(info().height.to_primitive())) {
-        auto read = (*state_)->read_row({});
+    while (auto next = (*state_)->next_row()) {
+        auto read = (*state_)->read_row(*next, {});
         if (read.is_err()) {
             (*state_)->failed = true;
             return read;
@@ -513,11 +543,10 @@ auto StreamDecoder::finish() -> PngResult<empty> {
 }
 
 auto StreamDecoder::decode() && -> PngResult<Image> {
-    if (state_.is_none() || (*state_)->failed || (*state_)->complete ||
-        (*state_)->rows_read != usize())
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete || ! (*state_)->row.is_empty())
         return Err(Error::InvalidState());
     if (info().animated) return Err(Error::UnsupportedAnimation());
-    auto finished = (*state_)->decode_all(true);
+    auto finished = (*state_)->decode_all();
     if (finished.is_err()) {
         (*state_)->failed = true;
         return Err(finished.unwrap_err());

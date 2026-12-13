@@ -1144,6 +1144,90 @@ TEST(Png, StreamFinishRejectsLateCrcAndTruncation) {
     }
 }
 
+TEST(Png, StreamAdam7PassRowsMatchExpandedPixels) {
+    for (const auto& format : formats) {
+        for (auto width : { 1u, 13u }) {
+            auto image = test_pixels(format, width, 11, Interlace::Adam7);
+            auto encoded =
+                lipng::encode(image, { .filter = Filter::Paeth, .idat_chunk_bytes = u32(3) })
+                    .unwrap();
+            auto expected = lipng::to_pixels(image).unwrap();
+            auto stream = lipng::StreamDecoder::open(rstd::io::Cursor(encoded.as_slice())).unwrap();
+            const auto stride = expected.stride();
+            const auto pixel  = licolor::pixel_bytes(stream.pixel_format());
+            Vec<u8>    row, seen;
+            row.resize(stride, u8());
+            seen.resize(usize(width * 11), u8());
+            usize count {};
+            while (auto span = stream.read_pass_row(row.deref_mut()).unwrap()) {
+                ASSERT_GT(span->count, u32());
+                ASSERT_GT(span->step, u32());
+                ASSERT_LT(span->y, image.header.height);
+                for (u32 i {}; i < span->count; ++i) {
+                    const auto x = span->x + span->step * i;
+                    ASSERT_LT(x, image.header.width);
+                    const auto offset = usize((span->y * image.header.width + x).to_primitive());
+                    ASSERT_EQ(seen[offset], u8());
+                    seen[offset] = u8(1);
+                    EXPECT_EQ(row.as_slice().subslice(usize(i.to_primitive()) * pixel, pixel),
+                              expected.bytes().subslice(offset * pixel, pixel));
+                    ++count;
+                }
+            }
+            EXPECT_EQ(count, seen.len());
+            EXPECT_TRUE(stream.reserve_working_bytes(usize(1)).unwrap_err().is_InvalidState());
+            EXPECT_TRUE(stream.finish().is_ok());
+        }
+    }
+}
+
+TEST(Png, StreamAdam7FinishUsesRowBudgetAndChecksTrailer) {
+    auto          image   = test_pixels({ ColorType::Grayscale, 8, 1 }, 31, 540, Interlace::Adam7);
+    auto          encoded = lipng::encode(image).unwrap();
+    array<u8, 31> row;
+    auto          limited =
+        lipng::StreamDecoder::open(rstd::io::Cursor(encoded.as_slice()), {}, usize(62)).unwrap();
+    EXPECT_TRUE(limited.read_pass_row(row.as_mut_slice()).unwrap_err().is_LimitExceeded());
+    for (bool corrupt : { false, true }) {
+        if (corrupt) {
+            auto last     = encoded.len() - usize(1);
+            encoded[last] = encoded[last] ^ u8(1);
+        }
+        auto stream =
+            lipng::StreamDecoder::open(rstd::io::Cursor(encoded.as_slice()), {}, usize(63))
+                .unwrap();
+        EXPECT_TRUE(stream.read_pass_row({}).unwrap_err().is_InvalidData());
+        auto first = stream.read_pass_row(row.as_mut_slice()).unwrap().unwrap();
+        EXPECT_EQ(first.x, u32());
+        EXPECT_EQ(first.y, u32());
+        EXPECT_EQ(first.step, u32(8));
+        EXPECT_EQ(first.count, u32(4));
+        EXPECT_TRUE(rstd::move(stream).decode().unwrap_err().is_InvalidState());
+        auto done = stream.finish();
+        if (corrupt)
+            EXPECT_TRUE(done.unwrap_err().is_ChecksumMismatch());
+        else
+            EXPECT_TRUE(done.is_ok());
+    }
+}
+
+TEST(Png, StreamAdam7FinishValidatesSkippedPaletteSamples) {
+    auto png = bytes("\x89PNG\r\n\x1a\n"_bytes);
+    append_chunk(png, "IHDR"_bytes, "\x00\x00\x00\x03\x00\x00\x00\x01\x02\x03\x00\x00\x01"_bytes);
+    append_chunk(png, "PLTE"_bytes, "\x12\x34\x56"_bytes);
+    // Three one-pixel rows with nonzero padding and an invalid final index.
+    auto compressed =
+        licompto::compress<licompto::ZlibEncoder>("\x00\x3f\x00\x3f\x00\x7f"_bytes).unwrap();
+    append_chunk(png, "IDAT"_bytes, compressed.as_slice());
+    append_chunk(png, "IEND"_bytes, {});
+    auto         stream = lipng::StreamDecoder::open(rstd::io::Cursor(png.as_slice())).unwrap();
+    array<u8, 9> row;
+    EXPECT_EQ(stream.read_pass_row(row.as_mut_slice()).unwrap().unwrap().x, u32());
+    EXPECT_EQ(stream.read_pass_row(row.as_mut_slice()).unwrap().unwrap().x, u32(2));
+    EXPECT_TRUE(stream.finish().unwrap_err().is_InvalidData());
+    EXPECT_TRUE(stream.finish().unwrap_err().is_InvalidState());
+}
+
 TEST(Png, StreamAdam7ContinuesIntoNativeDecode) {
     auto image = test_pixels({ ColorType::Rgba, 16, 4 }, 13, 11, Interlace::Adam7);
     image.ancillary.push(

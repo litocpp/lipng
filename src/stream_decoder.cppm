@@ -10,6 +10,10 @@ struct StreamDecoderState;
 
 export namespace lipng
 {
+struct PassRow {
+    u32 x, y, step, count;
+};
+
 class StreamDecoder {
     using Storage = Box<StreamDecoderState, SharedAllocator>;
     Option<Storage> state_;
@@ -48,6 +52,9 @@ public:
     auto reserve_working_bytes(usize bytes) -> PngResult<empty>;
     // The destination must hold exactly one expanded row of a non-interlaced PNG.
     auto read_row(mut_ref<u8[]> output) -> PngResult<empty>;
+    // Supply a full expanded row. The first count pixels belong at (x + i * step, y).
+    // None marks the end of the scanlines. Call finish() to validate the trailer.
+    auto read_pass_row(mut_ref<u8[]> output) -> PngResult<Option<PassRow>>;
     // Verifies remaining rows, the zlib trailer, PNG chunk checksums, and IEND.
     auto finish() -> PngResult<empty>;
     // Decodes the native image, including Adam7. Call before consuming any rows.

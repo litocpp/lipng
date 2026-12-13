@@ -61,8 +61,6 @@ void write_sample(mut_ref<u8[]> row,
     }
 }
 
-namespace
-{
 using rstd::size_t;
 using rstd::uint64_t;
 
@@ -87,6 +85,8 @@ auto row_bytes_for(size_t width, unsigned bits) -> uint64_t {
     return (static_cast<uint64_t>(width) * bits + 7) / 8;
 }
 
+namespace
+{
 auto channels(ColorType type, unsigned depth) -> unsigned {
     switch (type) {
     case ColorType::Grayscale:

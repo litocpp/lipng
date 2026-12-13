@@ -29,8 +29,9 @@ auto read_header(Image& image, ChunkHeader chunk, slice<u8> payload, DecodeLimit
 // The payload is needed for PLTE, tRNS, acTL, and sRGB.
 auto accept_chunk(Image& image, ChunkOrder& order, ChunkHeader chunk, slice<u8> payload = {})
     -> PngResult<Option<ChunkLocation>>;
-auto validate_row_indices(const Image& image, slice<u8> row) -> PngResult<empty>;
+auto validate_row_indices(const Image& image, slice<u8> row, rstd::size_t width)
+    -> PngResult<empty>;
 auto validate_indices(const Image& image, const Layout& layout) -> PngResult<empty>;
 auto expanded_format(const Image& image) noexcept -> licolor::PixelFormat;
-void expand_row(const Image& image, slice<u8> row, mut_ref<u8[]> output);
+void expand_row(const Image& image, slice<u8> row, rstd::size_t width, mut_ref<u8[]> output);
 } // namespace lipng
