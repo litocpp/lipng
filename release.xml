@@ -1,2 +1,11 @@
+<release version="0.1.1" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Read individual Adam7 pass rows with StreamDecoder::read_pass_row.</li>
+      <li>Stop decoding at IEND by default. Set require_eof to reject trailing data.</li>
+      <li>Collect Exif and XMP metadata and add Image::exif and Image::set_exif.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>
