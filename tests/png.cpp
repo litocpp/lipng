@@ -1313,3 +1313,86 @@ TEST(Png, CollectsExifAndTrailingXmpAndRewritesOrientation) {
     EXPECT_TRUE(broken.finish().unwrap_err().is_ChecksumMismatch());
     EXPECT_TRUE(failed.bytes(PacketKind::Xmp).is_none());
 }
+
+TEST(Png, IncrementalRowsResumeAcrossEveryByte) {
+    using Status = lipng::IncrementalStep::Status;
+    for (auto interlace : { Interlace::None, Interlace::Adam7 }) {
+        for (const auto& format : formats) {
+            auto image = test_pixels(format, 13, 11, interlace);
+            auto encoded =
+                lipng::encode(image, { .filter = Filter::Paeth, .idat_chunk_bytes = u32(7) })
+                    .unwrap();
+            auto    expected = lipng::to_pixels(image).unwrap();
+            auto    decoder  = lipng::IncrementalDecoder::make().unwrap();
+            Vec<u8> row;
+            usize   length {}, count {};
+            for (;;) {
+                auto result = decoder.advance(encoded.as_slice().subslice(usize(), length),
+                                              length == encoded.len(),
+                                              row.deref_mut());
+                ASSERT_TRUE(result.is_ok());
+                const auto step = result.unwrap();
+                if (step.status == Status::NeedInput) {
+                    ASSERT_LT(length, encoded.len());
+                    ++length;
+                } else if (step.status == Status::Metadata) {
+                    ASSERT_TRUE(row.is_empty());
+                    ASSERT_EQ(decoder.info().width, image.header.width);
+                    ASSERT_EQ(decoder.info().height, image.header.height);
+                    ASSERT_LT(length, encoded.len());
+                    ASSERT_TRUE(decoder.reserve_working_bytes(expected.stride()).is_ok());
+                    row.resize(expected.stride(), u8());
+                } else if (step.status == Status::Row) {
+                    ASSERT_LT(length, encoded.len());
+                    const auto pixel = licolor::pixel_bytes(decoder.pixel_format());
+                    for (u32 i {}; i < step.row.count; ++i) {
+                        const auto x = step.row.x + step.row.step * i;
+                        const auto offset =
+                            usize((step.row.y * image.header.width + x).to_primitive());
+                        EXPECT_EQ(row.as_slice().subslice(usize(i.to_primitive()) * pixel, pixel),
+                                  expected.bytes().subslice(offset * pixel, pixel));
+                        ++count;
+                    }
+                } else {
+                    ASSERT_EQ(length, encoded.len());
+                    EXPECT_EQ(count, usize(13 * 11));
+                    EXPECT_TRUE(
+                        decoder.advance(encoded.as_slice(), true).unwrap_err().is_InvalidState());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+TEST(Png, IncrementalPreviewChecksFinalInput) {
+    using Status          = lipng::IncrementalStep::Status;
+    auto          image   = test_pixels({ ColorType::Grayscale, 8, 1 }, 31, 64, Interlace::Adam7);
+    auto          encoded = lipng::encode(image).unwrap();
+    array<u8, 31> row;
+    auto          truncated = encoded.as_slice().subslice(usize(), encoded.len() - usize(1));
+    auto          decoder   = lipng::IncrementalDecoder::make().unwrap();
+    ASSERT_TRUE(decoder.advance(truncated, false).unwrap().status == Status::Metadata);
+    ASSERT_TRUE(decoder.advance(truncated, false, row.as_mut_slice()).unwrap().status ==
+                Status::Row);
+    while (decoder.advance(truncated, false, row.as_mut_slice()).unwrap().status == Status::Row) {
+    }
+    EXPECT_TRUE(decoder.advance(truncated, true).unwrap_err().is_UnexpectedEof());
+
+    encoded[encoded.len() - usize(1)] = encoded[encoded.len() - usize(1)] ^ u8(1);
+    decoder                           = lipng::IncrementalDecoder::make().unwrap();
+    for (;;) {
+        auto step = decoder.advance(encoded.as_slice(), true, row.as_mut_slice());
+        if (step.is_err()) {
+            EXPECT_TRUE(step.unwrap_err().is_ChecksumMismatch());
+            break;
+        }
+        auto status = step.unwrap().status;
+        ASSERT_TRUE(status == Status::Metadata || status == Status::Row);
+    }
+    decoder = lipng::IncrementalDecoder::make({}, usize(62)).unwrap();
+    ASSERT_TRUE(decoder.advance(encoded.as_slice(), true).unwrap().status == Status::Metadata);
+    EXPECT_TRUE(decoder.advance(encoded.as_slice(), true, row.as_mut_slice())
+                    .unwrap_err()
+                    .is_LimitExceeded());
+}

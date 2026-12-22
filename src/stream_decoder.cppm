@@ -6,12 +6,50 @@ using namespace rstd::prelude;
 namespace lipng
 {
 struct StreamDecoderState;
-}
+struct IncrementalDecoderState;
+} // namespace lipng
 
 export namespace lipng
 {
 struct PassRow {
     u32 x, y, step, count;
+};
+
+struct IncrementalStep {
+    enum class Status
+    {
+        NeedInput,
+        Metadata,
+        Row,
+        Complete
+    };
+    Status  status;
+    PassRow row {};
+};
+
+class IncrementalDecoder {
+    using Storage = Box<IncrementalDecoderState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit IncrementalDecoder(Storage state) noexcept;
+
+public:
+    IncrementalDecoder(const IncrementalDecoder&)                    = delete;
+    auto operator=(const IncrementalDecoder&) -> IncrementalDecoder& = delete;
+    IncrementalDecoder(IncrementalDecoder&& other) noexcept;
+    auto operator=(IncrementalDecoder&& other) noexcept -> IncrementalDecoder&;
+    ~IncrementalDecoder();
+
+    static auto make(DecodeLimits    limits            = {},
+                     usize           max_working_bytes = usize(256 * 1024 * 1024),
+                     SharedAllocator working           = {}) -> PngResult<IncrementalDecoder>;
+    // Supply a growing prefix of one PNG. No input or output pointer survives this call.
+    // After Metadata, pass a full expanded row as for StreamDecoder::read_pass_row.
+    auto advance(slice<u8> prefix, bool final, mut_ref<u8[]> output = {})
+        -> PngResult<IncrementalStep>;
+    auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
+    auto info() const&& -> const Header& = delete;
+    auto pixel_format() const noexcept -> licolor::PixelFormat;
+    auto reserve_working_bytes(usize bytes) -> PngResult<empty>;
 };
 
 class StreamDecoder {
