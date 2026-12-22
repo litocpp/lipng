@@ -204,7 +204,7 @@ struct Impl<fmt::Display, lipng::Error> : ImplBase<lipng::Error> {
 template<>
 struct Impl<fmt::Debug, lipng::Error> : Impl<fmt::Display, lipng::Error> {};
 template<>
-struct Impl<error::Error, lipng::Error> : DefaultInImpl<error::Error, lipng::Error> {
+struct Impl<error::Error, lipng::Error> : ImplBase<lipng::Error> {
     auto source() const noexcept -> Option<error::ErrorRef> {
         RSTD_MATCH(this->self()) {
             RSTD_CASE(Codec, cause) {

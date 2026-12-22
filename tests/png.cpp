@@ -897,7 +897,7 @@ struct ShortPngInput {
 namespace rstd
 {
 template<>
-struct Impl<io::Read, ShortPngInput> : DefaultInImpl<io::Read, ShortPngInput> {
+struct Impl<io::Read, ShortPngInput> : ImplBase<ShortPngInput> {
     auto read(mut_ref<u8[]> out) -> io::Result<usize> {
         auto& input = this->self();
         auto& read  = input.read.get_mut();
